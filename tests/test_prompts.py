@@ -1,5 +1,6 @@
 """Tests for bench.prompts: base prompt, role texts, the shipped placeholder files (docs/spec-exp3.md sections 2, 7)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -99,11 +100,18 @@ SHIPPED_FILES = {
 
 
 @pytest.mark.parametrize("name, placeholders", SHIPPED_FILES.items())
-def test_shipped_files_are_placeholders_with_their_slots(name, placeholders):
+def test_shipped_files_have_their_slots(name, placeholders):
     text = (SHIPPED / name).read_text(encoding="utf-8")
-    assert text.startswith("PLACEHOLDER\n")
+    assert "PLACEHOLDER" not in text
     for slot in placeholders:
         assert slot in text
+    assert set(re.findall(r"\{\w+\}", text)) == set(placeholders)  # no other slot-like text
+
+
+def test_shipped_texts_are_the_same_in_every_tier_except_the_tier_file():
+    """Only tiers/tier<k>.md differs between tiers; tier 1 and tier 2 share it (spec-exp3 sections 2, 7)."""
+    texts = [(SHIPPED / "tiers" / f"tier{k}.md").read_text(encoding="utf-8").splitlines() for k in (1, 2, 3, 4)]
+    assert texts[0] == texts[1] and len({len(t) for t in texts}) == 1  # same number of lines in every tier
 
 
 def test_shipped_tier1_text_is_tier2s():
