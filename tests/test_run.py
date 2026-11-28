@@ -45,14 +45,16 @@ def fake_meltzer(cfg, run_dir, model_factory=None):
         if meta["dir"].startswith(FLAKY_EXECUTION) and not FAILED_ONCE:
             FAILED_ONCE.add(meta["dir"])
             raise RuntimeError("a flaky stack")
-        capped = meta["dir"] == STEP_CAPPED
-        text = "Stopped: the turn reached max_turn_steps (40 model requests).\n" if capped else f"LESSONS of {meta['dir']}\n"
-        (folder / "stdout.txt").write_text(text, encoding="utf-8")
+        capped = meta["dir"] == STEP_CAPPED  # its lessons turn also ends at its step cap
+        text = "Stopped: the turn reached max_turn_steps (3 model requests).\n" if capped else f"LESSONS of {meta['dir']}\n"
+        (folder / "stdout.txt").write_text("the episode's reply\n", encoding="utf-8")
+        (folder / "lessons_stdout.txt").write_text(text, encoding="utf-8")
         (folder / "stderr.txt").write_text("", encoding="utf-8")
         (folder / SESSION).parent.mkdir(parents=True, exist_ok=True)
         (folder / SESSION).write_text(json.dumps({"type": "session_meta"}) + "\n", encoding="utf-8")
         end = "max_turn_steps" if capped else "final_answer"
-        state.store.set("meltzer", {"exit_code": 0, "time_limit_hit": False, "end_reason": end, "wait_seconds": 0.1})
+        lessons = {"lessons_exit_code": 0, "lessons_end_reason": end} if meta["phase"] == "search" else {}
+        state.store.set("meltzer", {"exit_code": 0, "time_limit_hit": False, "end_reason": end, "wait_seconds": 0.1, **lessons})
         return state
 
     return solve

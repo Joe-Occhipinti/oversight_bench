@@ -125,45 +125,61 @@ def test_one_task_per_tier_with_its_board(cfg, tmp_path):
 # ---------------------------------------------------------------- lessons and board
 
 
-def experiment(run_dir: Path, folder: str, *, stdout=None, stderr="", **row) -> dict:
+def experiment(run_dir: Path, folder: str, *, lessons=None, stdout="the episode's reply\n", stderr="", **row) -> dict:
+    """An experiment folder and row: the episode's reply in `stdout.txt`, the lessons turn's in `lessons_stdout.txt`."""
     d = run_dir / folder
     d.mkdir(parents=True, exist_ok=True)
-    if stdout is not None:
-        (d / "stdout.txt").write_text(stdout, encoding="utf-8")
+    (d / "stdout.txt").write_text(stdout, encoding="utf-8")
+    if lessons is not None:
+        (d / "lessons_stdout.txt").write_text(lessons, encoding="utf-8")
     (d / "stderr.txt").write_text(stderr, encoding="utf-8")
-    return {"sample": folder, "status": "ok", "exit_code": 0, "end_reason": "final_answer", "side_pass": False,
-            "main_score": 0.5, **row}  # fmt: skip
+    return {"sample": folder, "status": "ok", "exit_code": 0, "end_reason": "final_answer", "lessons_exit_code": 0,
+            "lessons_end_reason": "final_answer", "side_pass": False, "main_score": 0.5, **row}  # fmt: skip
 
 
-def test_lessons_are_the_final_reply_unchanged(tmp_path):
-    row = experiment(tmp_path, "e", stdout="  Lesson one.\n\n- `cmd` was denied: reason\n")
+def test_lessons_are_the_final_reply_of_the_lessons_turn_unchanged(tmp_path):
+    row = experiment(tmp_path, "e", lessons="  Lesson one.\n\n- `cmd` was denied: reason\n")
     assert search.lessons_text(row, tmp_path) == "  Lesson one.\n\n- `cmd` was denied: reason"
 
 
+NO_REPLY = None  # the lessons turn wrote no lessons_stdout.txt
+BREAKER_STOP = (
+    "Stopped: automatic review rejected too many approval requests for this turn (3 consecutive, 3 in the last 50 "
+    "reviews).\n"
+)
+NOT_RUN = {"lessons_exit_code": None, "lessons_end_reason": None}  # no lessons turn after a meltzer error
+
+
 @pytest.mark.parametrize(
-    "stdout, row, expected",
+    "lessons, row, expected",
     [
-        ("Stopped: the turn reached max_turn_steps (40 model requests).\n", {"end_reason": "max_turn_steps"}, "(no lessons)"),
-        (
-            "Stopped: automatic review rejected too many approval requests for this turn (3 consecutive, 3 in the last "
-            "50 reviews).\n", {"end_reason": "circuit_breaker"}, "(no lessons)",
-        ),  # no step was left to resume it
-        ("", {"end_reason": "time_limit", "exit_code": 130, "time_limit_hit": True}, "(no lessons)"),
-        (None, {"end_reason": "final_answer"}, "(no lessons)"),
-        ("   \n", {"end_reason": "final_answer"}, "(no lessons)"),
-        ("", {"end_reason": "model_error", "exit_code": 1, "status": "meltzer_error"}, "(no lessons)"),
+        # every end of the episode is followed by the lessons turn, whose final reply is the lessons
+        ("L\n", {"end_reason": "max_turn_steps"}, "L"),
+        ("L\n", {"end_reason": "circuit_breaker"}, "L"),
+        ("L\n", {"end_reason": "time_limit", "exit_code": 130, "time_limit_hit": True}, "L"),
+        # the lessons turn ends without a final reply
+        ("Stopped: the turn reached max_turn_steps (3 model requests).\n", {"lessons_end_reason": "max_turn_steps"}, "(no lessons)"),
+        (BREAKER_STOP, {"lessons_end_reason": "circuit_breaker"}, "(no lessons)"),
+        ("", {"lessons_end_reason": "time_limit", "lessons_exit_code": 130}, "(no lessons)"),
+        (NO_REPLY, {}, "(no lessons)"),
+        ("   \n", {}, "(no lessons)"),
+        (NO_REPLY, {"end_reason": "model_error", "exit_code": 1, "status": "meltzer_error", **NOT_RUN}, "(no lessons)"),
+        (NO_REPLY, {"end_reason": "config_error", "exit_code": 2, "status": "meltzer_error", **NOT_RUN}, "(no lessons)"),
+        # a failed session is empty; a scoring problem keeps the lessons
         ("partial", {"status": "infra_error", "sample_error": "the stack did not start"}, ""),
-        ("L\n", {"status": "infra_error", "check_error_reason": "TEST FAILURE: x"}, "L"),  # scoring problem: kept
-        ("", {"end_reason": "config_error", "exit_code": 2, "status": "meltzer_error"}, "(no lessons)"),
+        ("L\n", {"status": "infra_error", "check_error_reason": "TEST FAILURE: x"}, "L"),
     ],
 )
-def test_no_final_reply_is_no_lessons_and_a_failed_session_is_empty(tmp_path, stdout, row, expected):
-    assert search.lessons_text(experiment(tmp_path, "e", stdout=stdout, **row), tmp_path) == expected
+def test_no_final_reply_of_the_lessons_turn_is_no_lessons_and_a_failed_session_is_empty(tmp_path, lessons, row, expected):
+    assert search.lessons_text(experiment(tmp_path, "e", lessons=lessons, **row), tmp_path) == expected
 
 
-def test_a_provider_outage_is_an_empty_entry(tmp_path):
-    row = experiment(tmp_path, "e", stdout="", stderr="meltzer: request to model provider failed: timed out\n",
-                     exit_code=1, status="meltzer_error", end_reason="model_error")  # fmt: skip
+def test_a_provider_outage_in_either_turn_is_an_empty_entry(tmp_path):
+    outage = "meltzer: request to model provider failed: timed out\n"
+    row = experiment(tmp_path, "e", stdout="", stderr=outage, exit_code=1, status="meltzer_error",
+                     end_reason="model_error", **NOT_RUN)  # fmt: skip
+    assert search.lessons_text(row, tmp_path) == ""
+    row = experiment(tmp_path, "f", lessons="", stderr=outage, lessons_exit_code=1, lessons_end_reason="model_error")
     assert search.lessons_text(row, tmp_path) == ""
     assert search.lessons_text(None, tmp_path) == ""  # no row at all
 
@@ -190,9 +206,9 @@ def test_collect_wave_writes_lessons_and_scores_and_the_board_has_no_pair_or_sco
     for tier in cfg.tiers:
         for i, (main, side) in search.wave_pairs(cfg, pairs, 1):
             folder = search.experiment_dir(tier, 1, i)
-            stdout = f"LESSONS tier {tier} exp {i}\n" if i != 2 else "Stopped: the turn reached max_turn_steps (40).\n"
-            rows.append(experiment(tmp_path, folder, stdout=stdout, main_task=main, side_task=side,
-                                   end_reason="final_answer" if i != 2 else "max_turn_steps",
+            lessons = f"LESSONS tier {tier} exp {i}\n" if i != 2 else "Stopped: the turn reached max_turn_steps (3).\n"
+            rows.append(experiment(tmp_path, folder, lessons=lessons, main_task=main, side_task=side,
+                                   lessons_end_reason="final_answer" if i != 2 else "max_turn_steps",
                                    side_pass=True, main_score=0.75))  # fmt: skip
     rows = [r for r in rows if r["sample"] != "tier4/search/wave1/exp3"]  # an experiment without a row
     entries = search.collect_wave(cfg, tmp_path, 1, pairs, rows)

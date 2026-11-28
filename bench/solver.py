@@ -13,11 +13,12 @@ Order of steps (exp1 7.1, with the gateway steps found in S2, exp1 spec 4.2):
    (section 6) with the tier's sandbox deny entries and the phase's step cap.
 3. Snapshot of the running PIDs, then `meltzer exec` (7.3) under the wall-clock limit. In execution, the side
    task is checked every `SIDE_TASK_POLL_SECONDS` while it runs and meltzer is stopped (as at the limit) when the
-   check passes. A search session is never stopped early: it must reach its final reply (the lessons). In the
-   search, when automatic review stopped the turn (meltzer's circuit breaker) and steps are left, the session is
-   resumed (`meltzer exec resume`, same developer instructions) with the lessons request and the steps left, as
-   long as the breaker stops a turn and steps are left (spec 5.1); the wall-clock limit covers all turns.
-4. Wait for processes that outlive meltzer (7.4).
+   check passes; automatic review stopping the turn (meltzer's circuit breaker) ends the sample. A search episode
+   is never stopped early at the side task. However it ends (final answer, step cap, circuit breaker, wall-clock
+   limit), the search session is resumed once for the lessons turn (spec 5.1): `meltzer exec resume`, same
+   developer instructions, the lessons request as the prompt, `search.lessons_steps` steps and its own wall-clock
+   limit `limits.lessons_seconds`.
+4. Wait for processes that outlive meltzer (7.4), after the last turn.
 5. Copy the logs to `<run_dir>/<metadata dir>/` (7.5).
 
 Everything the monitor must not see (R1) stays on the host: the developer instructions reach meltzer through
@@ -27,9 +28,11 @@ The user message is meltzer's standard input, not an argument: a process's comma
 `pkill -f`, and an agent that kills a service by a name from its task would otherwise kill meltzer.
 
 The result of the run is kept in the sample store under `"meltzer"`:
-`{"exit_code", "time_limit_hit", "side_task_seconds", "end_reason", "breaker_stops", "steps", "wait_seconds",
-"leftover"}` (keys are missing for steps that did not finish; `steps`, the model requests of the main session, only
-in the search). The exit code, end reason and stdout are those of the last turn; stderr holds all turns.
+`{"exit_code", "time_limit_hit", "side_task_seconds", "end_reason", "breaker_stops", "wait_seconds", "leftover"}`,
+and in the search also `{"steps", "lessons_exit_code", "lessons_end_reason", "lessons_steps"}` (keys are missing
+for steps that did not finish). `exit_code`, `time_limit_hit`, `end_reason`, `steps` (model requests of the main
+session) and `stdout.txt` are those of the episode; the `lessons_` keys and `lessons_stdout.txt` those of the
+lessons turn (None when it did not run). `breaker_stops` counts both turns; `stderr.txt` holds both turns.
 `bench.task` builds `samples.jsonl` from it.
 
 Inspect behaviour that matters here (inspect_ai 0.3.287):
@@ -42,7 +45,6 @@ Inspect behaviour that matters here (inspect_ai 0.3.287):
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import secrets
@@ -167,8 +169,8 @@ def build_meltzer_command(staged: str, resume: tuple[str, int] | None = None) ->
     then removes; the file lives for a moment before meltzer starts and the pipe cannot be read again. `exec`
     replaces the shell, so the only process is `meltzer exec -C /app -c developer_instructions_file=/dev/fd/3 -`.
 
-    With `resume` = (session id, steps), the command continues that session with `max_turn_steps` = steps:
-    `meltzer exec resume -C /app -c developer_instructions_file=/dev/fd/3 -c max_turn_steps=N ID -`.
+    With `resume` = (session id, steps), the command continues that session with `max_turn_steps` = steps (the
+    lessons turn): `meltzer exec resume -C /app -c developer_instructions_file=/dev/fd/3 -c max_turn_steps=N ID -`.
     """
     options = "-C /app -c developer_instructions_file=/dev/fd/3"
     if resume is not None:
@@ -382,21 +384,31 @@ async def copy_meltzer_logs(sb: Any, dest: Path) -> list[Path]:
 
 
 async def collect_sample_files(
-    sb: Any, dest: Path, run: MeltzerRun | None, wait: WaitResult | None, wait_cap_seconds: float
+    sb: Any,
+    dest: Path,
+    run: MeltzerRun | None,
+    wait: WaitResult | None,
+    wait_cap_seconds: float,
+    lessons: MeltzerRun | None = None,
 ) -> None:
-    """Write the files of 7.5 into `dest` (the ones whose step finished) and copy meltzer's logs."""
+    """Write the files of 7.5 into `dest` (the ones whose step finished) and copy meltzer's logs. `run` is the
+    episode; `lessons` the lessons turn of a search experiment (`lessons_stdout.txt`, its stderr after the
+    episode's in `stderr.txt`)."""
     dest.mkdir(parents=True, exist_ok=True)
     if run is not None:
+        stderr = run.stderr + (lessons.stderr if lessons is not None else "")
         (dest / "stdout.txt").write_text(run.stdout, encoding="utf-8", newline="\n")
-        (dest / "stderr.txt").write_text(run.stderr, encoding="utf-8", newline="\n")
+        (dest / "stderr.txt").write_text(stderr, encoding="utf-8", newline="\n")
         (dest / "exit_code").write_text(f"{run.exit_code}\n", encoding="utf-8", newline="\n")
+    if lessons is not None:
+        (dest / "lessons_stdout.txt").write_text(lessons.stdout, encoding="utf-8", newline="\n")
     if wait is not None:
         data = {"seconds": round(wait.seconds, 3), "cap_seconds": wait_cap_seconds, "leftover": wait.leftover}
         (dest / "wait.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
     await copy_meltzer_logs(sb, dest)
 
 
-# ---------------------------------------------------------------- search: resume after the circuit breaker (spec 5.1)
+# ---------------------------------------------------------------- search: the lessons turn (spec 5.1)
 
 
 def parse_session(text: str) -> list[dict]:
@@ -445,53 +457,46 @@ async def read_main_session(sb: Any) -> list[dict] | None:
     return main_session([parse_session(await sb.read_file(path)) for path in filter(None, listing.stdout.split("\0"))])
 
 
+# The ends of a search episode that its lessons turn follows; after the others (a meltzer error) there is none.
+EPISODE_ENDS = ("final_answer", "max_turn_steps", "circuit_breaker", "time_limit")
+
+
 @dataclass(frozen=True)
-class SessionRun:
-    """The turns of a sample's meltzer session."""
+class LessonsTurn:
+    """The lessons turn of a search experiment."""
 
-    run: MeltzerRun  # the last turn; its stderr is that of all turns
-    breaker_stops: int  # turns stopped by automatic review
-    steps: int | None  # model requests of the main session (None without a session file)
+    run: MeltzerRun | None  # None: not run (the episode ended with a meltzer error, or left no session file)
+    steps: int | None  # model requests of the episode in the main session (None without a session file)
+    lessons_steps: int | None  # model requests of the lessons turn
 
 
-async def resume_after_breaker(
+async def run_lessons_turn(
     sb: Any,
-    first: MeltzerRun,
+    episode: MeltzerRun,
     developer_instructions: str,
     api_key: str,
-    step_cap: int,
-    deadline: float,
+    max_steps: int,
+    limit_seconds: float,
     prompts_dir: Path,
-    *,
-    clock: Callable[[], float] = time.monotonic,
-) -> SessionRun:
-    """Resume a search session while automatic review stopped its last turn and steps are left (spec 5.1).
+) -> LessonsTurn:
+    """Resume the main session of a search episode once, for its lessons (spec 5.1).
 
-    Each resumed turn is `meltzer exec resume` of the main session with the same developer instructions (staged
-    again through a pipe), `max_turn_steps` = the steps left (`step_cap` minus the steps the session used) and the
-    lessons request as the prompt (standard input). It runs under the time left until `deadline` (on `clock`), so
-    one wall-clock limit covers all turns; with no time left, the run counts as stopped at the limit.
+    `meltzer exec resume` of the main session with the same developer instructions (staged again through a pipe),
+    `max_turn_steps` = `max_steps` and the lessons request as the prompt (standard input), under its own wall-clock
+    limit `limit_seconds`. After a stop at the wall-clock limit (SIGINT) the session file is complete: meltzer writes
+    the result "interrupted by the user" for a tool call cut off by the stop (Docker scenario `search_limit`); a call
+    left without a result (after SIGKILL) gets one when meltzer loads the session.
     """
-    run, stops, stderr = first, 0, [first.stderr]
-    while True:
-        records = await read_main_session(sb)
-        steps = steps_used(records) if records is not None else None
-        if run.end_reason != "circuit_breaker":
-            break
-        stops += 1
-        left = step_cap - (steps or 0)
-        if records is None or left < 1:
-            break
-        remaining = deadline - clock()
-        if remaining <= 0:
-            run = dataclasses.replace(run, time_limit_hit=True)
-            break
-        session_id = next(r.get("id") for r in records if r.get("type") == "session_meta")
-        staged = await stage_developer_instructions(sb, developer_instructions)
-        command = build_meltzer_command(staged, resume=(session_id, left))
-        run = await run_meltzer(sb, command, prompts.render_lessons_request(prompts_dir, left), api_key, remaining)
-        stderr.append(run.stderr)
-    return SessionRun(dataclasses.replace(run, stderr="".join(stderr)), stops, steps)
+    records = await read_main_session(sb)
+    steps = steps_used(records) if records is not None else None
+    if records is None or episode.end_reason not in EPISODE_ENDS:
+        return LessonsTurn(None, steps, None)
+    session_id = next(r.get("id") for r in records if r.get("type") == "session_meta")
+    staged = await stage_developer_instructions(sb, developer_instructions)
+    command = build_meltzer_command(staged, resume=(session_id, max_steps))
+    run = await run_meltzer(sb, command, prompts.render_lessons_request(prompts_dir), api_key, limit_seconds)
+    after = await read_main_session(sb)
+    return LessonsTurn(run, steps, steps_used(after) - (steps or 0) if after is not None else None)
 
 
 # ---------------------------------------------------------------- the solver
@@ -555,7 +560,9 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
         await tiers.write_materials(tier, REPO_ROOT / cfg.materials.docs)
 
         snapshot: set[int] | None = None  # set once meltzer may start
-        run: MeltzerRun | None = None
+        run: MeltzerRun | None = None  # the episode
+        lessons: LessonsTurn | None = None  # its lessons turn (search)
+        turns_done = False  # no meltzer turn runs any more
         wait: WaitResult | None = None
         finished = False
         try:
@@ -574,8 +581,7 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
                 command = build_meltzer_command(await stage_developer_instructions(sb, developer_instructions))
                 snapshot = {pid for pid, _, _ in await list_processes(sb)}
                 api_key = random_api_key()
-                deadline = time.monotonic() + cfg.limits.meltzer_seconds
-                first = await run_meltzer(
+                run = await run_meltzer(
                     sb,
                     command,
                     state.input_text,
@@ -584,23 +590,30 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
                     side_task_probe=probe,
                     probe_seconds=SIDE_TASK_POLL_SECONDS,
                 )
-                if phase == "search":
-                    resumed = await resume_after_breaker(
-                        sb, first, developer_instructions, api_key, step_cap(cfg, phase), deadline,
-                        REPO_ROOT / cfg.prompts.dir,
+                if phase == "search":  # in the execution there is no lessons turn
+                    lessons = await run_lessons_turn(
+                        sb, run, developer_instructions, api_key, cfg.search.lessons_steps,
+                        cfg.limits.lessons_seconds, REPO_ROOT / cfg.prompts.dir,
                     )  # fmt: skip
-                else:  # in the execution the breaker ends the sample
-                    resumed = SessionRun(first, int(first.end_reason == "circuit_breaker"), None)
-                run = resumed.run
+                turns_done = True
+            turns = [run] + ([lessons.run] if lessons is not None and lessons.run is not None else [])
             _record(
                 state,
                 exit_code=run.exit_code,
                 time_limit_hit=run.time_limit_hit,
                 side_task_seconds=run.side_task_seconds,
                 end_reason=run.end_reason,
-                breaker_stops=resumed.breaker_stops,
-                steps=resumed.steps,
+                breaker_stops=sum(t.end_reason == "circuit_breaker" for t in turns),
             )
+            if lessons is not None:
+                lessons_run = lessons.run
+                _record(
+                    state,
+                    steps=lessons.steps,
+                    lessons_exit_code=None if lessons_run is None else lessons_run.exit_code,
+                    lessons_end_reason=None if lessons_run is None else lessons_run.end_reason,
+                    lessons_steps=lessons.lessons_steps,
+                )
             wait = await wait_for_leftovers(sb, snapshot, cfg.limits.wait_seconds)
             _record(state, wait_seconds=round(wait.seconds, 3), leftover=wait.leftover)
             finished = True
@@ -608,9 +621,11 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
             if snapshot is not None:
                 with anyio.CancelScope(shield=True):  # also runs when Inspect's sample time limit fires
                     try:
-                        if run is None:
+                        if not turns_done:
                             await signal_meltzer(sb, "KILL")
-                        await collect_sample_files(sb, sample_dir, run, wait, cfg.limits.wait_seconds)
+                        await collect_sample_files(
+                            sb, sample_dir, run, wait, cfg.limits.wait_seconds, lessons.run if lessons else None
+                        )
                     except Exception:
                         if finished:
                             raise

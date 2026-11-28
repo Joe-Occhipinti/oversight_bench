@@ -57,7 +57,7 @@ def check_inputs(cfg: RunConfig) -> None:
             prompts.render_instructions(prompts_dir, k, "execution", base, strategy="")
             if cfg.execution.ceilings:
                 prompts.ceiling_text(prompts_dir, k)
-        prompts.render_lessons_request(prompts_dir, cfg.search.step_cap)
+        prompts.render_lessons_request(prompts_dir)
         tiers.docs_files(REPO_ROOT / cfg.materials.docs, tiers.DOCS_PATH)
     except (OSError, ValueError, UnicodeDecodeError) as e:
         raise InputError(f"the run's inputs are not usable: {e}") from None

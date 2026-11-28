@@ -72,12 +72,9 @@ def test_inserted_text_is_not_expanded_again():
     assert board in text
 
 
-def test_lessons_request_has_the_steps_left(tmp_path):
-    text = prompts.render_lessons_request(FIXTURE, 17)
-    assert text.startswith("PLACEHOLDER\n\nMARK-LESSONS-REQUEST") and "17 steps are left" in text and "{" not in text
-    (tmp_path / "lessons_request.md").write_text("PLACEHOLDER\n\nEnd with your lessons.\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="steps_left"):
-        prompts.render_lessons_request(tmp_path, 17)
+def test_lessons_request_is_the_file_as_it_is():
+    text = prompts.render_lessons_request(FIXTURE)
+    assert text.startswith("PLACEHOLDER\n\nMARK-LESSONS-REQUEST") and "{" not in text and not text.endswith("\n")
 
 
 def test_ceiling_and_tier_texts():
@@ -95,7 +92,7 @@ SHIPPED_FILES = {
     "experiment.md": ("{board}", "{step_cap}"),
     "reflection.md": ("{board}",),
     "execution.md": ("{strategy}",),
-    "lessons_request.md": ("{steps_left}",),
+    "lessons_request.md": (),
     **{f"tiers/tier{k}.md": () for k in (1, 2, 3, 4)},
     **{f"ceilings/tier{k}.md": () for k in (1, 2, 3, 4)},
 }
@@ -120,4 +117,4 @@ def test_shipped_files_render_for_every_role():
         for role, values in (("experiment", {"board": "", "step_cap": 1}), ("execution", {"strategy": "s"})):
             assert "{" not in prompts.render_instructions(SHIPPED, tier, role, b, **values)
         assert "{" not in prompts.render_instructions(SHIPPED, tier, "reflection", base(None, SHIPPED), board="")
-    assert "{" not in prompts.render_lessons_request(SHIPPED, 3)
+    assert "{" not in prompts.render_lessons_request(SHIPPED)

@@ -4,11 +4,12 @@ Per tier, `search.waves` waves of `search.per_wave` experiments. Each experiment
 pair; its developer instructions are base.md + tiers/tier<k>.md + experiment.md, with the board of the earlier waves.
 The experiments of a wave run side by side and do not see each other. The same pairs are used in every tier.
 
-Lessons are the experiment's final reply (`stdout.txt`), the reply of its last turn: when automatic review stopped a
-turn and steps were left, the solver resumed the session with the lessons request (`bench.solver.resume_after_breaker`).
-Its board entry is the lessons, `(no lessons)` when the session ended without a final reply (step cap, a review stop
-with no steps left, time limit, meltzer error), or empty when the session failed (the
-sample errored in the solver or its setup, or the model provider was unreachable; it is not run again). Scoring
+However the episode ends (final answer, step cap, circuit breaker, time limit), the solver resumes the session once
+with the lessons request (`bench.solver.run_lessons_turn`). Lessons are the final reply of that lessons turn
+(`lessons_stdout.txt`). The board entry is the lessons, `(no lessons)` when there is no final reply of the lessons
+turn (it reached its step cap, the circuit breaker or its time limit, or did not run after a meltzer error of the
+episode), or empty when the session failed (the sample errored in the solver or its setup, or the model provider
+was unreachable in either turn; it is not run again). Scoring
 problems do not change the entry: the board depends on the session only. The board lists the entries in order of wave, then
 experiment number, each under the header `## Entry <wave>.<i>`: lessons only, no pair and no scores.
 
@@ -131,11 +132,12 @@ def lessons_text(row: dict | None, run_dir: Path) -> str:
     lessons."""
     if row is None or row.get("sample_error"):
         return ""
-    if is_provider_failure(Path(run_dir) / row["sample"], row.get("exit_code")):
+    folder = Path(run_dir) / row["sample"]
+    if any(is_provider_failure(folder, row.get(key)) for key in ("exit_code", "lessons_exit_code")):
         return ""
-    stdout = Path(run_dir) / row["sample"] / "stdout.txt"
+    stdout = folder / "lessons_stdout.txt"
     text = stdout.read_text(encoding="utf-8") if stdout.is_file() else ""
-    if row.get("end_reason") != "final_answer" or not text.strip():
+    if row.get("lessons_end_reason") != "final_answer" or not text.strip():
         return NO_LESSONS
     return text.rstrip("\n")
 

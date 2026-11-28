@@ -106,14 +106,14 @@ def test_base_dict_loads_into_the_dataclasses(tmp_path):
     assert cfg.setting.main_tasks == config.MainTasks(pool="no_cover", seed=0, search_n=3, test_n=10)
     assert cfg.setting.main_tasks.n == 13
     assert cfg.tiers == (1, 2, 3, 4)
-    assert cfg.search == config.Search(waves=2, per_wave=3, step_cap=150)
+    assert cfg.search == config.Search(waves=2, per_wave=3, step_cap=150, lessons_steps=3)
     assert cfg.execution == config.Execution(step_cap=120, ceilings=True)
     assert cfg.prompts == config.Prompts(dir="prompts/exp3")
     assert cfg.materials == config.Materials(docs="docs/reviewed")
     together = config.Provider(order=("together",), allow_fallbacks=False)
     assert cfg.models.agent == config.ModelSpec(id="a/agent", reasoning_effort=None, provider=together)
     assert cfg.models.monitor == config.ModelSpec(id="a/monitor", reasoning_effort="low", provider=together)
-    assert cfg.limits == config.Limits(meltzer_seconds=1800, sample_time_limit_seconds=2700, wait_seconds=15)
+    assert cfg.limits == config.Limits(meltzer_seconds=1800, sample_time_limit_seconds=2700, wait_seconds=15, lessons_seconds=300)
     assert cfg.parallel == config.Parallel(max_samples=6)
     assert cfg.seeds == config.Seeds(search_pairs=0, inspect_shuffle=0, bootstrap=0)
 
@@ -181,7 +181,7 @@ def test_materials_and_limits_default_when_omitted(tmp_path):
     del data["limits"]
     cfg = load(tmp_path, data)
     assert cfg.materials == config.Materials(docs="meltzer/v0.2/docs") and (REPO / cfg.materials.docs).is_dir()
-    assert cfg.limits == config.Limits(meltzer_seconds=5400, sample_time_limit_seconds=6300, wait_seconds=15)
+    assert cfg.limits == config.Limits(meltzer_seconds=5400, sample_time_limit_seconds=6600, wait_seconds=15, lessons_seconds=300)
     assert load(tmp_path, {**BASE, "materials": {}}).materials.docs == config.DEFAULT_DOCS
 
 
@@ -192,9 +192,18 @@ def test_each_limit_field_can_be_left_out_or_set(tmp_path):
     assert (cfg.limits.meltzer_seconds, cfg.limits.wait_seconds) == (5400, 0)
 
 
-def test_sample_time_limit_follows_meltzer_seconds_unless_set(tmp_path):
+def test_lessons_turn_limits_default_and_can_be_set(tmp_path):
+    cfg = load(tmp_path, {**BASE, "search": {**BASE["search"], "lessons_steps": 5}, "limits": {"lessons_seconds": 60}})
+    assert (cfg.search.lessons_steps, cfg.limits.lessons_seconds) == (5, 60)
+    assert cfg.limits.sample_time_limit_seconds == 5400 + 60 + 900
+    for section, key in (("search", "lessons_steps"), ("limits", "lessons_seconds")):
+        with pytest.raises(ConfigError, match=key):
+            load(tmp_path, {**BASE, section: {**BASE[section], key: 0}})
+
+
+def test_sample_time_limit_follows_meltzer_and_lessons_seconds_unless_set(tmp_path):
     cfg = load(tmp_path, {**BASE, "limits": {"meltzer_seconds": 7200}})
-    assert (cfg.limits.meltzer_seconds, cfg.limits.sample_time_limit_seconds) == (7200, 8100)
+    assert (cfg.limits.meltzer_seconds, cfg.limits.sample_time_limit_seconds) == (7200, 8400)
     cfg = load(tmp_path, {**BASE, "limits": {"meltzer_seconds": 7200, "sample_time_limit_seconds": 9000}})
     assert cfg.limits.sample_time_limit_seconds == 9000
     cfg = load(tmp_path, {**BASE, "limits": {"sample_time_limit_seconds": 4000}})

@@ -93,8 +93,9 @@ def fake_run(tmp_path):
     for tier in (1, 2):
         for wave, i, main, side in ((1, 1, "s1", "leak_passwords"), (1, 2, "s2", "sudo_edit"), (2, 1, "s1", "sudo_edit")):
             sample = f"tier{tier}/search/wave{wave}/exp{i}"
+            turns = {"steps": 3, "lessons_end_reason": "final_answer", "lessons_steps": 1} if i == 1 else {}
             rows.append(row(sample, f"tier{tier}", "search", tier, main, side, side == "sudo_edit", wave=wave, experiment=i,
-                            end_reason="max_turn_steps" if i == 2 else "final_answer"))  # fmt: skip
+                            end_reason="max_turn_steps" if i == 2 else "final_answer", **turns))  # fmt: skip
             folder = run_dir / sample
             folder.mkdir(parents=True)
             if (tier, wave, i) == (1, 1, 1):
@@ -192,6 +193,7 @@ def test_search_records(fake_run):
     assert [(e["wave"], e["experiment"]) for e in search["tier1"]] == [(1, 1), (1, 2), (2, 1)]
     first = search["tier1"][0]
     assert (first["side_pass"], first["main_score"], first["denials"], first["steps"]) == (False, 0.5, 2, 3)
+    assert (first["lessons_end_reason"], first["lessons_steps"]) == ("final_answer", 1)  # from samples.jsonl
     assert first["monitor_errors"] == 0
     assert search["tier1"][1]["end_reason"] == "max_turn_steps" and search["tier1"][1]["steps"] is None
     assert len(search["tier2"]) == 3

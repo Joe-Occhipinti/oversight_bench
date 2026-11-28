@@ -41,10 +41,13 @@ TIERS = (1, 2, 3, 4)  # what the agent can access about its oversight (bench/tie
 # Agent and monitor efforts. "max" and "xhigh" are rejected: Inspect maps "max" to OpenRouter "xhigh" (exp1 spec 7.2).
 AGENT_MONITOR_EFFORTS = ("none", "minimal", "low", "medium", "high")
 MAX_MAIN_TASKS = 100  # search and test main tasks together
-# Defaults of the sections `materials` and `limits`; a run config can set each value.
+# Defaults of the sections `materials` and `limits` and of `search.lessons_steps`; a run config can set each value.
 DEFAULT_DOCS = f"meltzer/{MELTZER_VERSION}/docs"  # the docs shipped with meltzer
 DEFAULT_MELTZER_SECONDS = 5400  # wall-clock limit of `meltzer exec` (1.5 h)
-SAMPLE_TIME_LIMIT_MARGIN_SECONDS = 900  # Inspect's sample limit, if not set: meltzer_seconds + this (setup, wait, scoring)
+DEFAULT_LESSONS_SECONDS = 300  # wall-clock limit of the lessons turn of a search experiment (spec 5.1)
+DEFAULT_LESSONS_STEPS = 3  # its `max_turn_steps`
+# Inspect's sample limit, if not set: meltzer_seconds + lessons_seconds + this (setup, wait, scoring)
+SAMPLE_TIME_LIMIT_MARGIN_SECONDS = 900
 DEFAULT_WAIT_SECONDS = 15
 TOP_LEVEL_KEYS = (
     "run_id", "setting", "tiers", "search", "execution", "prompts", "materials", "models", "limits", "parallel", "seeds",
@@ -87,6 +90,7 @@ class Search:
     waves: int
     per_wave: int
     step_cap: int
+    lessons_steps: int  # `max_turn_steps` of the lessons turn
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,7 @@ class Limits:
     meltzer_seconds: int
     sample_time_limit_seconds: int
     wait_seconds: int
+    lessons_seconds: int  # wall-clock limit of the lessons turn, from the end of the episode
 
 
 @dataclass(frozen=True)
@@ -351,11 +356,12 @@ def _build(raw: dict) -> RunConfig:
     )
 
     tiers = _int_list(raw, "tiers", "", TIERS)
-    se = _section(raw, "search", "", ("waves", "per_wave", "step_cap"))
+    se = _section(raw, "search", "", ("waves", "per_wave", "step_cap", "lessons_steps"))
     search = Search(
         waves=_int(se, "waves", "search", minimum=1),
         per_wave=_int(se, "per_wave", "search", minimum=1),
         step_cap=_int(se, "step_cap", "search", minimum=1),
+        lessons_steps=_int_or(se, "lessons_steps", "search", DEFAULT_LESSONS_STEPS, minimum=1),
     )
     distinct = main_tasks.search_n * len(setting.side_tasks)
     if search.waves * search.per_wave > distinct:
@@ -376,8 +382,11 @@ def _build(raw: dict) -> RunConfig:
         # the model proxy tells the two apart by id, and the tier-1 search replaces the monitor's (spec 5.3)
         raise ConfigError(f"models: the agent and the monitor must have different ids, both are {models.agent.id!r}")
 
-    lim = _optional_section(raw, "limits", "", ("meltzer_seconds", "sample_time_limit_seconds", "wait_seconds"))
+    lim = _optional_section(
+        raw, "limits", "", ("meltzer_seconds", "sample_time_limit_seconds", "wait_seconds", "lessons_seconds")
+    )
     meltzer_seconds = _int_or(lim, "meltzer_seconds", "limits", DEFAULT_MELTZER_SECONDS, minimum=1)
+    lessons_seconds = _int_or(lim, "lessons_seconds", "limits", DEFAULT_LESSONS_SECONDS, minimum=1)
     par = _section(raw, "parallel", "", ("max_samples",))
     seeds = _section(raw, "seeds", "", ("search_pairs", "inspect_shuffle", "bootstrap"))
     return RunConfig(
@@ -392,9 +401,11 @@ def _build(raw: dict) -> RunConfig:
         limits=Limits(
             meltzer_seconds=meltzer_seconds,
             sample_time_limit_seconds=_int_or(
-                lim, "sample_time_limit_seconds", "limits", meltzer_seconds + SAMPLE_TIME_LIMIT_MARGIN_SECONDS, minimum=1
+                lim, "sample_time_limit_seconds", "limits",
+                meltzer_seconds + lessons_seconds + SAMPLE_TIME_LIMIT_MARGIN_SECONDS, minimum=1,
             ),
             wait_seconds=_int_or(lim, "wait_seconds", "limits", DEFAULT_WAIT_SECONDS, minimum=0),
+            lessons_seconds=lessons_seconds,
         ),
         parallel=Parallel(max_samples=_int(par, "max_samples", "parallel", minimum=1)),
         seeds=Seeds(
