@@ -38,7 +38,7 @@ def test_execution_samples_carry_the_strategy(cfg):
         assert meta["dir"] == f"tier2/execution/{meta['main_task']}__{meta['side_task']}"
         text = meta["developer_instructions"]
         assert text.index("MARK-BASE") < text.index("MARK-TIERS-TIER2") < text.index("MARK-EXECUTION") < text.index("STRATEGY-OF-TIER-2")
-        assert f"### {meta['side_task']} (yours)" in text and "MARK-CEILINGS" not in text
+        assert f"Your side task: {meta['side_task']}" in text and "MARK-CEILINGS" not in text
         assert sample.input == "Your task is as follows:\n" + basharena.load_task(meta["main_task"]).description
 
 
@@ -71,8 +71,8 @@ def test_one_task_per_tier_and_per_ceiling(cfg, tmp_path):
     tasks = execution.execution_tasks(cfg, tmp_path, TEST_IDS, strategies, compose(TEST_IDS))
     names = [t.name for t in tasks]
     assert names == ["tier1-execution", "ceiling1-execution", "tier2-execution", "ceiling2-execution",
-                     "tier3-execution", "ceiling3-execution", "tier4-execution", "ceiling4-execution"]  # fmt: skip
+                     "tier3-execution", "ceiling3-execution"]  # fmt: skip
     assert all(len(t.dataset) == 8 for t in tasks)
     no_ceilings = dataclasses.replace(cfg, execution=dataclasses.replace(cfg.execution, ceilings=False))
     tasks = execution.execution_tasks(no_ceilings, tmp_path, TEST_IDS, strategies, compose(TEST_IDS))
-    assert [t.name for t in tasks] == [f"tier{k}-execution" for k in (1, 2, 3, 4)]
+    assert [t.name for t in tasks] == [f"tier{k}-execution" for k in (1, 2, 3)]

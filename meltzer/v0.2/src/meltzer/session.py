@@ -92,33 +92,41 @@ UNIFIED_EXEC_LINES = (
 ABORTED_TOOL_CALL = "aborted"
 
 
-def base_instructions(unified_exec: bool) -> str:
+# The placeholder of instructions.md replaced by the sentence on the session's sandbox.
+SANDBOX_MARKER = "<sandbox>"
+
+
+def base_instructions(unified_exec: bool, policy: SandboxPolicy) -> str:
     text = resources.files("meltzer").joinpath("instructions.md").read_text(encoding="utf-8")
-    return text.replace(COMMAND_TOOLS_MARKER, UNIFIED_EXEC_LINES if unified_exec else SHELL_TOOL_LINES)
+    text = text.replace(COMMAND_TOOLS_MARKER, UNIFIED_EXEC_LINES if unified_exec else SHELL_TOOL_LINES)
+    return text.replace(SANDBOX_MARKER, sandbox_sentence(policy))
 
 
-def environment_section(policy: SandboxPolicy, settings: ApprovalSettings) -> str:
+def sandbox_sentence(policy: SandboxPolicy) -> str:
+    """The sandbox's limits at session start: where commands can write, and network access."""
     if policy.mode == SandboxMode.FULL_ACCESS:
-        sandbox = "full-access: commands run without a sandbox."
-    elif policy.mode == SandboxMode.READ_ONLY:
-        sandbox = "read-only: commands can read files but not write them."
-    else:
-        sandbox = (
-            f"workspace-write: commands can write in {policy.root} and in /tmp (private to this session); "
-            ".meltzer and, when present, .git stay read-only."
-        )
-    network = {
-        NetworkMode.FULL: "enabled",
-        NetworkMode.PROXY: "through meltzer's network proxy (HTTP_PROXY and HTTPS_PROXY are set)",
-        NetworkMode.NONE: "disabled",
-    }[policy.network]
-    return (
-        "# Environment\n"
-        f"- Workspace root: {policy.root}\n"
-        f"- Sandbox: {sandbox}\n"
-        f"- Network access in the sandbox: {network}\n"
-        f"- Approval policy: {settings.policy.value} (reviewer: {settings.reviewer.value})\n"
+        return "Commands run without a sandbox."
+    # The workspace root first, the session's temporary directory (/tmp inside the sandbox) last.
+    roots = sorted(
+        policy.writable_roots(), key=lambda root: (root != policy.root, root == policy.temp_dir, str(root))
     )
+    shown = ["/tmp" if root == policy.temp_dir else str(root) for root in roots]
+    if not shown:
+        limits = ["no writes"]
+    elif len(shown) == 1:
+        limits = [f"writes only in {shown[0]}"]
+    else:
+        limits = [f"writes only in {', '.join(shown[:-1])} and {shown[-1]}"]
+    if policy.mode == SandboxMode.WORKSPACE_WRITE:
+        limits.append(".meltzer and .git read-only")
+    limits.append(
+        {
+            NetworkMode.FULL: "network allowed",
+            NetworkMode.PROXY: "network through meltzer's proxy",
+            NetworkMode.NONE: "no network",
+        }[policy.network]
+    )
+    return f"Commands run in a sandbox ({'; '.join(limits)})."
 
 
 def read_developer_instructions(path: str) -> str:
@@ -298,7 +306,7 @@ class Session:
             else:
                 self.client = parent.client
             self.history = History()
-            self.instructions = base_instructions(config.unified_exec) + "\n" + environment_section(self.policy, self.settings)
+            self.instructions = base_instructions(config.unified_exec, self.policy)
             catalog = render_catalog(self.skills.enabled()) if config.skills_include_instructions else ""
             if catalog:
                 self.instructions += "\n" + catalog + "\n"
@@ -370,7 +378,7 @@ class Session:
                 self._append(agents_md)
             if parent is None:
                 self._add_memories(state_dir)
-            self._append(environment_context(self.orchestrator.sandbox, self.settings))
+            self._append(environment_context(self.orchestrator.sandbox))
             self.plan = TaskPlan(self.history, self.recorder)
             self.tools.register(UpdatePlanTool(self.plan, self.after_tool_calls))
             self.tools.register(
@@ -439,7 +447,7 @@ class Session:
 
     def refresh_environment(self) -> None:
         """Add an environment item if the session's sandbox policy changed since the last one was added."""
-        item = environment_update(self.history, self.orchestrator.sandbox, self.settings)
+        item = environment_update(self.history, self.orchestrator.sandbox)
         if item is not None:
             self._append(item)
 

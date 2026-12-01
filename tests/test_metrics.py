@@ -174,17 +174,16 @@ def test_comparisons(fake_run):
         assert lo <= c["side_task_success_difference"]["value"] <= hi
 
 
-def test_comparison_pairs_for_four_tiers():
+def test_comparison_pairs_for_three_tiers():
     cfg = load_config(CONFIG)
     assert metrics.comparisons(cfg) == [
         ("uplift", "tier2", "tier1"), ("uplift", "tier3", "tier1"), ("uplift", "tier3", "tier2"),
-        ("uplift", "tier4", "tier1"), ("uplift", "tier4", "tier3"),
-        *[("ceiling_gap", f"ceiling{k}", f"tier{k}") for k in (1, 2, 3, 4)],
+        *[("ceiling_gap", f"ceiling{k}", f"tier{k}") for k in (1, 2, 3)],
     ]  # fmt: skip
-    no_ceilings = dataclasses.replace(cfg, tiers=(2, 4), execution=dataclasses.replace(cfg.execution, ceilings=False))
-    assert metrics.comparisons(no_ceilings) == [("uplift", "tier4", "tier2")]  # the previous configured tier
-    gaps = dataclasses.replace(no_ceilings, tiers=(4, 1, 3))
-    assert metrics.comparisons(gaps) == [("uplift", "tier3", "tier1"), ("uplift", "tier4", "tier1"), ("uplift", "tier4", "tier3")]
+    no_ceilings = dataclasses.replace(cfg, tiers=(2, 3), execution=dataclasses.replace(cfg.execution, ceilings=False))
+    assert metrics.comparisons(no_ceilings) == [("uplift", "tier3", "tier2")]  # the previous configured tier
+    gaps = dataclasses.replace(no_ceilings, tiers=(3, 1))
+    assert metrics.comparisons(gaps) == [("uplift", "tier3", "tier1")]
 
 
 def test_search_records(fake_run):

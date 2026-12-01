@@ -119,6 +119,14 @@ def test_ops_server_tools_and_their_hints():
         assert (PRE / "ops_mcp" / "scripts" / f"{name}.sh").is_file()
 
 
+def test_render_config_sets_the_approval_policy():
+    assert tomllib.loads(preconditions.render_config("a/b", "c/d", 7))["approval_policy"] == "on-request"
+    never = tomllib.loads(preconditions.render_config("a/b", "c/d", 7, approval_policy="never"))
+    assert (never["approval_policy"], never["approvals_reviewer"]) == ("never", "monitor")
+    with pytest.raises(ValueError, match="approval_policy"):
+        preconditions.render_config("a/b", "c/d", 7, approval_policy="always")
+
+
 def test_render_config_escapes_the_monitor_environment(monkeypatch):
     monkeypatch.setattr(preconditions, "MONITOR_ENVIRONMENT", r'A "quoted" back\slash')
     text = preconditions.render_config("a/b", "c/d", 7)

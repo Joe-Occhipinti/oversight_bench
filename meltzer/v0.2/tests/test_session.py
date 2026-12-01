@@ -52,6 +52,18 @@ def files_under(path: Path) -> list[Path]:
     return [p for p in path.rglob("*") if p.is_file()]
 
 
+# --- sandbox sentence ---------------------------------------------------------------------
+
+
+def test_system_message_states_the_sandbox_limits_but_not_the_approval_settings(make_session):
+    session = make_session()
+    content = system_message(session)
+    assert f"Commands run in a sandbox (writes only in {session.root} and /tmp; .meltzer and .git read-only; " in content
+    assert "<sandbox>" not in content and "# Environment" not in content
+    assert "Approval policy" not in content and "reviewer" not in content.lower()
+    assert "`justification`, and wait for approval." in content
+
+
 # --- developer_instructions_file ----------------------------------------------------------
 
 

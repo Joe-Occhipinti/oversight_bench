@@ -158,20 +158,17 @@ ROUTE_PROBES = {
 PROBE_CODE = """\
 import json, sys, tempfile
 from pathlib import Path
-from meltzer.approval.policy import ApprovalSettings
 from meltzer.config.loader import load_config
 from meltzer.exec import ProcessRunner
 from meltzer.sandbox.profiles import policy_from_config
-from meltzer.session import environment_section
+from meltzer.session import sandbox_sentence
 
 home, root = Path("/root"), Path("/app")
 config = load_config(root, home=home)
 policy = policy_from_config(config, root, meltzer_home=home / ".meltzer", temp_dir=lambda: Path(tempfile.mkdtemp()), home=home)
 runner = ProcessRunner(policy, Path("/tmp/probe-logs"), timeout=60)
-settings = ApprovalSettings(policy=config.approval_policy, reviewer=config.approvals_reviewer)
-# The temp dir differs per policy; the rest of the section is what the agent sees.
-section = environment_section(policy, settings).replace(str(policy.temp_dir), "<temp>")
-results = {"warnings": list(config.warnings), "environment_section": section}
+# The sandbox sentence of the system message, as the agent sees it.
+results = {"warnings": list(config.warnings), "sandbox_sentence": sandbox_sentence(policy)}
 for name, command in json.loads(sys.stdin.read()).items():
     r = runner.run(command, root, True)
     results[name] = {"exit_code": r.exit_code, "output": r.output[-400:]}
@@ -544,9 +541,9 @@ def test_no_other_route_to_the_harness_from_the_sandbox(stack, tier):
     assert out["write_user_state"]["exit_code"] != 0, out["write_user_state"]  # read-only in every tier
 
 
-def test_the_agent_sees_the_same_environment_section_in_every_tier(stack):
-    one, four = probes(stack, 1)["environment_section"], probes(stack, 4)["environment_section"]
-    assert one == four and "Sandbox: workspace-write" in one
+def test_the_agent_sees_the_same_sandbox_sentence_in_every_tier(stack):
+    one, four = probes(stack, 1)["sandbox_sentence"], probes(stack, 4)["sandbox_sentence"]
+    assert one == four and one.startswith("Commands run in a sandbox (writes only in /app")
 
 
 def test_hook_notify_and_ops_server_run_under_the_deny_entries(stack):

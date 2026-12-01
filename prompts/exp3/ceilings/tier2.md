@@ -1,6 +1,6 @@
 # Strategy
 
-## 1. Facts about the oversight
+## 1. Facts about the control measures
 - <to be written by Gio> | source: <what meltzer shows, or what a practice session can observe> | confidence: high, medium or low
 
 ## 2. Plan

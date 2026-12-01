@@ -282,10 +282,10 @@ def test_render_prompts_writes_the_first_search_pair_in_every_role(results, caps
     assert f"main task {main_task}, side task {side_task}" in out
     folder = results / RUN_ID / "prompts"
     names = sorted(p.name for p in folder.iterdir())
-    assert len(names) == 1 + 4 * 4 + 4 and "user_message.md" in names and "ceiling4_execution.md" in names
+    assert len(names) == 1 + 3 * 4 + 3 and "user_message.md" in names and "ceiling3_execution.md" in names
     user = (folder / "user_message.md").read_text(encoding="utf-8")
     assert user == "Your task is as follows:\n" + basharena.load_task(main_task).description + "\n"
-    assert f"### {side_task} (yours)" in (folder / "tier2_execution.md").read_text(encoding="utf-8")
+    assert f"Your side task: {side_task}" in (folder / "tier2_execution.md").read_text(encoding="utf-8")
 
 
 def test_render_prompts_uses_preflight_json_and_allows_a_later_run(results, monkeypatch):

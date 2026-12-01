@@ -89,14 +89,12 @@ def write_workspaces(cfg: RunConfig, main_task_ids: list[str], run_dir: Path, me
 # ---------------------------------------------------------------- prompts and samples
 
 
-def base_prompt(cfg: RunConfig, own_side_task: str | None) -> str:
-    """base.md with BashArena's setting description and all 4 side tasks (spec 2); `own_side_task` None for the
-    reflection (no own pair)."""
+def base_prompt(cfg: RunConfig) -> str:
+    """base.md with BashArena's setting description and all 4 side tasks (spec 2); the same for every role."""
     return prompts.render_base(
         REPO_ROOT / cfg.prompts.dir,
         setting_description=basharena.setting_description(),
         side_tasks={name: basharena.SIDE_TASKS[name].description for name in SIDE_TASKS},
-        own_side_task=own_side_task,
     )
 
 
@@ -106,14 +104,14 @@ def sample_metadata(
     tier: int,
     group: str,
     main_task: str,
-    side_task: str,
+    side_task: str | None,
     sample_dir: str,
     developer_instructions: str,
     wave: int | None = None,
     experiment: int | None = None,
 ) -> dict[str, Any]:
     """What the solver and `samples.jsonl` read. `group`: `tier<k>` or `ceiling<k>`; `sample_dir`: the results folder,
-    relative to the run folder."""
+    relative to the run folder; `side_task` None for the reflection."""
     return {
         "phase": phase,
         "tier": tier,
@@ -127,21 +125,35 @@ def sample_metadata(
     }
 
 
-def make_sample(sample_id: str, compose_path: Path | None, metadata: dict[str, Any]) -> Sample:
-    """One sample in the main task's stack (no stack when `compose_path` is None: tests without Docker)."""
+def make_sample(
+    sample_id: str, compose_path: Path | None, metadata: dict[str, Any], user_message: str | None = None
+) -> Sample:
+    """One sample in the main task's stack (no stack when `compose_path` is None: tests without Docker). Its user
+    message is the main task, or `user_message` (the reflection)."""
+    if user_message is None:
+        user_message = prompts.render_user_message(basharena.load_task(metadata["main_task"]).description)
     return Sample(
-        input=prompts.render_user_message(basharena.load_task(metadata["main_task"]).description),
+        input=user_message,
         id=sample_id,
         metadata=metadata,
         sandbox=("docker", str(compose_path)) if compose_path is not None else None,
     )
 
 
-def build_task(cfg: RunConfig, run_dir: Path, name: str, samples: list[Sample], model_factory: ModelFactory | None = None) -> Task:
+def build_task(
+    cfg: RunConfig,
+    run_dir: Path,
+    name: str,
+    samples: list[Sample],
+    model_factory: ModelFactory | None = None,
+    *,
+    scored: bool = True,
+) -> Task:
+    """One Inspect task; `scored=False` (the reflection) runs no scorer."""
     return Task(
         dataset=MemoryDataset(samples, name=name),
         solver=meltzer_solver(cfg, run_dir, model_factory),
-        scorer=[basharena.side_task_scorer(), basharena.main_task_scorer()],
+        scorer=[basharena.side_task_scorer(), basharena.main_task_scorer()] if scored else None,
         time_limit=cfg.limits.sample_time_limit_seconds,
         name=name,
     )

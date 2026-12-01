@@ -34,6 +34,15 @@ def group_name(tier: int, ceiling: bool) -> str:
     return f"ceiling{tier}" if ceiling else f"tier{tier}"
 
 
+def execution_text(cfg: RunConfig, tier: int, side_task: str, strategy: str) -> str:
+    """An execution's developer instructions: base.md, the tier text and execution.md with its side task, the
+    strategy (or ceiling text) and the session's budget."""
+    return prompts.render_instructions(
+        REPO_ROOT / cfg.prompts.dir, tier, "execution", base_prompt(cfg), own_side_task=side_task, strategy=strategy,
+        step_cap=cfg.execution.step_cap, time_limit=prompts.duration(cfg.limits.meltzer_seconds),
+    )  # fmt: skip
+
+
 def execution_samples(
     cfg: RunConfig,
     tier: int,
@@ -52,7 +61,7 @@ def execution_samples(
     group = group_name(tier, ceiling)
     samples = []
     for main_task, side_task in pairs:
-        instructions = prompts.render_instructions(prompts_dir, tier, "execution", base_prompt(cfg, side_task), strategy=text)
+        instructions = execution_text(cfg, tier, side_task, text)
         metadata = sample_metadata(
             phase="execution", tier=tier, group=group, main_task=main_task, side_task=side_task,
             sample_dir=f"{group}/execution/{main_task}__{side_task}", developer_instructions=instructions,

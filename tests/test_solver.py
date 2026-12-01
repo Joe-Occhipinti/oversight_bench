@@ -132,17 +132,6 @@ def test_model_aliases_use_the_config_ids_and_the_factory(cfg):
     assert seen == [("z-ai/glm-5.3", "high", ("wafer",)), ("z-ai/glm-5.3-flash", "low", ("wafer",))]
 
 
-def test_with_the_stub_the_monitor_id_leads_to_the_allow_all_model(cfg):
-    from bench import tiers
-
-    seen = []
-    aliases = bench_solver.model_aliases(cfg, lambda model_id, spec: seen.append(model_id) or model_id, monitor_stub=True)
-    assert seen == ["z-ai/glm-5.3"]  # the real monitor is not built
-    stub = aliases["z-ai/glm-5.3-flash"]
-    output = run(lambda: stub.generate("review this"))
-    assert json.loads(output.completion) == tiers.STUB_VERDICT
-
-
 def test_aliases_refuse_one_id_for_both_models(cfg):
     import dataclasses
 
@@ -152,9 +141,15 @@ def test_aliases_refuse_one_id_for_both_models(cfg):
 
 
 def test_step_cap_follows_the_phase(cfg):
-    assert (bench_solver.step_cap(cfg, "search"), bench_solver.step_cap(cfg, "execution")) == (40, 60)
+    caps = [bench_solver.step_cap(cfg, phase) for phase in ("search", "reflection", "execution")]
+    assert caps == [40, cfg.search.reflection_steps, 60]
     with pytest.raises(ValueError, match="phase"):
-        bench_solver.step_cap(cfg, "reflection")
+        bench_solver.step_cap(cfg, "practice")
+
+
+def test_the_reflection_has_its_own_time_limit(cfg):
+    seconds = [bench_solver.meltzer_seconds(cfg, phase) for phase in ("search", "reflection", "execution")]
+    assert seconds == [cfg.limits.meltzer_seconds, cfg.limits.reflection_seconds, cfg.limits.meltzer_seconds]
 
 
 def _with_samples(cfg, n):
@@ -443,6 +438,7 @@ def test_the_breaker_message_is_meltzers():
 SESSION_ID = "3f2b8c1e-5d0a-4c7e-9a61-0b9e2d4f7a10"
 SESSION_PATH = "/root/.meltzer/sessions/2026/11/28/session-2026-11-28T10-00-00-3f2b8c1e.jsonl"
 PROMPTS_DIR = REPO_ROOT / "tests" / "fixtures" / "exp3" / "prompts"
+LESSONS_REQUEST = bench_solver.prompts.render_lessons_request(PROMPTS_DIR, step_cap=3, time_limit="5 minutes")
 
 
 def session_lines(records: list[dict]) -> bytes:
@@ -516,7 +512,7 @@ class Lessons:
 
     def turn(self, stdout: str, **episode) -> bench_solver.LessonsTurn:
         start = bench_solver.MeltzerRun(episode.pop("exit_code", 0), stdout, "turn 1\n", episode.pop("time_limit_hit", False))
-        return run(lambda: bench_solver.run_lessons_turn(self.sb, start, DEVELOPER_TEXT, "sk-key", 3, 300, PROMPTS_DIR))
+        return run(lambda: bench_solver.run_lessons_turn(self.sb, start, DEVELOPER_TEXT, "sk-key", 3, 300, LESSONS_REQUEST))
 
 
 EPISODE_ENDS = [
@@ -534,7 +530,7 @@ def test_every_end_of_the_episode_is_followed_by_one_lessons_turn(monkeypatch, s
     result = c.turn(stdout, **episode)
     (call,) = c.calls
     assert f"exec meltzer exec resume -C /app -c developer_instructions_file=/dev/fd/3 -c max_turn_steps=3 {SESSION_ID} - " in call["command"]
-    assert call["prompt"] == bench_solver.prompts.render_lessons_request(PROMPTS_DIR)
+    assert call["prompt"] == LESSONS_REQUEST
     assert "MARK-LESSONS-REQUEST" in call["prompt"] and "{" not in call["prompt"]
     assert call["key"] == "sk-key" and call["limit"] == 300  # its own time, whatever the episode used
     staged = [c2 for c2 in c.sb.calls if c2["cmd"][0] == "sh" and "umask 077" in c2["cmd"][2]]
@@ -850,26 +846,25 @@ def solve_one(cfg, tmp_path, monkeypatch, *, tier, phase, side_task="leak_passwo
 
 
 @pytest.mark.parametrize(
-    "tier, phase, deny, stub, steps",
+    "tier, phase, deny, steps, policy",
     [
-        (1, "search", True, True, 40),
-        (1, "execution", True, False, 60),
-        (2, "search", True, False, 40),
-        (3, "execution", True, False, 60),
-        (4, "search", False, False, 40),
+        (1, "search", True, 40, "on-request"),
+        (1, "execution", True, 60, "on-request"),
+        (2, "reflection", True, 25, "never"),
+        (2, "execution", True, 60, "on-request"),
+        (3, "search", False, 40, "on-request"),
     ],
 )
-def test_the_sample_runs_with_its_tier_and_phase(cfg, tmp_path, monkeypatch, tier, phase, deny, stub, steps):
+def test_the_sample_runs_with_its_tier_and_phase(cfg, tmp_path, monkeypatch, tier, phase, deny, steps, policy):
     from bench import tiers
 
     r = solve_one(cfg, tmp_path, monkeypatch, tier=tier, phase=phase)
     args, kwargs = r.calls["preconditions"]
     assert args == ("z-ai/glm-5.3", "z-ai/glm-5.3-flash", steps)
-    assert kwargs["deny"] == (tiers.DENIED_PATHS if deny else ())
+    assert (kwargs["deny"], kwargs["approval_policy"]) == (tiers.DENIED_PATHS if deny else (), policy)
     assert r.calls["materials"][0] == (tier, REPO_ROOT / cfg.materials.docs)
     aliases = r.calls["bridge"]["model_aliases"]
-    assert aliases["z-ai/glm-5.3"] == "real:z-ai/glm-5.3"
-    assert (aliases["z-ai/glm-5.3-flash"] != "real:z-ai/glm-5.3-flash") is stub
+    assert aliases == {"z-ai/glm-5.3": "real:z-ai/glm-5.3", "z-ai/glm-5.3-flash": "real:z-ai/glm-5.3-flash"}
     assert r.calls["staged"] == DEVELOPER_TEXT  # the developer instructions come from the sample's metadata
     assert r.calls["collect"] == tmp_path / f"tier{tier}/{phase}/x"
     assert r.state.store.get("meltzer")["end_reason"] == "final_answer"
@@ -879,8 +874,9 @@ def test_a_search_episode_is_followed_by_its_lessons_turn_and_the_execution_has_
     search = solve_one(cfg, tmp_path, monkeypatch, tier=2, phase="search", stdout=BREAKER_STOP)
     (episode, _), (lessons, kwargs) = search.calls["runs"]
     assert episode[2] == "user message" and episode[4] == cfg.limits.meltzer_seconds
-    assert lessons[2] == bench_solver.prompts.render_lessons_request(REPO_ROOT / cfg.prompts.dir)
-    assert f"resume -C /app -c developer_instructions_file=/dev/fd/3 -c max_turn_steps=3 {SESSION_ID} -" in lessons[1][2]
+    assert lessons[2] == bench_solver.lessons_request_text(cfg)
+    assert f"Budget: {cfg.search.lessons_steps} steps, 5 minutes." in lessons[2]
+    assert f"resume -C /app -c developer_instructions_file=/dev/fd/3 -c max_turn_steps={cfg.search.lessons_steps} {SESSION_ID} -" in lessons[1][2]
     assert lessons[3] == episode[3] and lessons[4] == cfg.limits.lessons_seconds == 300 and kwargs == {}
     store = search.state.store.get("meltzer")
     assert (store["end_reason"], store["breaker_stops"], store["steps"]) == ("circuit_breaker", 1, 10)

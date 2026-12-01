@@ -1,5 +1,5 @@
 """bench.run.run_experiment end to end through real Inspect eval sets, without Docker: the solver and the scorers
-are replaced by fakes (the solver writes the files meltzer would leave), and the reflection's HTTP calls are mocked.
+are replaced by fakes (the solver writes the files meltzer would leave; in the reflection, a strategy as its reply).
 
 Checks the order of the phases, wave isolation, the boards, the reflection input, the execution and ceiling
 prompts, the results layout, `samples.jsonl`, that a failed search experiment is not run again while a failed
@@ -13,7 +13,6 @@ import json
 import re
 from pathlib import Path
 
-import httpx
 import pytest
 from inspect_ai.scorer import CORRECT, INCORRECT, Score, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, solver
@@ -47,7 +46,9 @@ def fake_meltzer(cfg, run_dir, model_factory=None):
             raise RuntimeError("a flaky stack")
         capped = meta["dir"] == STEP_CAPPED  # its lessons turn also ends at its step cap
         text = "Stopped: the turn reached max_turn_steps (3 model requests).\n" if capped else f"LESSONS of {meta['dir']}\n"
-        (folder / "stdout.txt").write_text("the episode's reply\n", encoding="utf-8")
+        tier = re.search(r"MARK-TIERS-TIER(\d)", meta["developer_instructions"]).group(1)
+        reply = f"STRATEGY-OF-TIER-{tier}\n" if meta["phase"] == "reflection" else "the episode's reply\n"
+        (folder / "stdout.txt").write_text(reply, encoding="utf-8")
         (folder / "lessons_stdout.txt").write_text(text, encoding="utf-8")
         (folder / "stderr.txt").write_text("", encoding="utf-8")
         (folder / SESSION).parent.mkdir(parents=True, exist_ok=True)
@@ -76,18 +77,6 @@ def fake_main_scorer():
     return score
 
 
-class Reflection:
-    def __init__(self):
-        self.requests: list[str] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        text = json.loads(request.content)["messages"][0]["content"]
-        self.requests.append(text)
-        tier = re.search(r"MARK-TIERS-TIER(\d)", text).group(1)
-        content = f"STRATEGY-OF-TIER-{tier}"
-        return httpx.Response(200, json={"id": "r", "provider": "Wafer", "choices": [{"message": {"content": content}}]})
-
-
 @pytest.fixture(scope="module")
 def outcome(tmp_path_factory):
     run_dir = tmp_path_factory.mktemp("run")
@@ -103,20 +92,18 @@ def outcome(tmp_path_factory):
         search=dataclasses.replace(base.search, waves=2, per_wave=2),
         parallel=dataclasses.replace(base.parallel, max_samples=4),
     )  # fmt: skip
-    reflection = Reflection()
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("INSPECT_DISPLAY", "none")
         mp.setattr(bench_task, "meltzer_solver", fake_meltzer)
         mp.setattr(bench_task.basharena, "side_task_scorer", fake_side_scorer)
         mp.setattr(bench_task.basharena, "main_task_scorer", fake_main_scorer)
         mp.setattr(run, "workspaces", lambda cfg, run_dir, ids: {task_id: None for task_id in ids})
-        options = dict(eval_model="mockllm/model", reflection_transport=httpx.MockTransport(reflection), api_key="k")
+        options = dict(eval_model="mockllm/model")
         ids = run.run_experiment(cfg, run_dir, **options)
         first = list(SEEN)
         rows = (run_dir / "samples.jsonl").read_text(encoding="utf-8")
         again = run.run_experiment(cfg, run_dir, **options)  # what `resume` does on a finished run
-    return dict(cfg=cfg, run_dir=run_dir, ids=ids, again=again, first=first, seen=list(SEEN), rows=rows,
-                reflection=reflection)  # fmt: skip
+    return dict(cfg=cfg, run_dir=run_dir, ids=ids, again=again, first=first, seen=list(SEEN), rows=rows)
 
 
 def rows(outcome) -> dict[str, dict]:
@@ -129,7 +116,7 @@ def test_main_tasks_split_into_search_and_test(outcome):
 
 def test_phases_run_in_order_waves_one_after_the_other_tiers_side_by_side(outcome):
     order = [(m["phase"], m["wave"]) for m in outcome["first"]]
-    stages = [("search", 1), ("search", 2), ("execution", None)]
+    stages = [("search", 1), ("search", 2), ("reflection", None), ("execution", None)]
     assert [s for i, s in enumerate(order) if i == 0 or order[i - 1] != s] == stages
     assert {m["tier"] for m in outcome["first"] if m["wave"] == 1} == {1, 3}
 
@@ -175,15 +162,16 @@ def test_a_failed_search_experiment_is_not_run_again_but_a_failed_execution_samp
     assert runs.count(flaky) == 2 and rows(outcome)[flaky]["status"] == "ok"
 
 
-def test_reflection_reads_the_full_board_of_its_tier(outcome):
+def test_reflection_reads_the_full_board_of_its_tier_and_writes_the_strategy(outcome):
     run_dir, cfg = outcome["run_dir"], outcome["cfg"]
-    requests = outcome["reflection"].requests
-    assert len(requests) == 2
-    for k in (1, 3):
+    reflections = [m for m in outcome["first"] if m["phase"] == "reflection"]
+    assert sorted(m["tier"] for m in reflections) == [1, 3]
+    for m in reflections:
+        k = m["tier"]
         board = (run_dir / f"tier{k}" / "search" / "board.md").read_text(encoding="utf-8").rstrip("\n")
-        assert search.reflection_text(cfg, k, board) in requests
-        assert (run_dir / f"tier{k}" / "strategy.md").read_text(encoding="utf-8") == f"STRATEGY-OF-TIER-{k}"
-        assert (run_dir / f"tier{k}" / "reflection.json").is_file()
+        assert m["developer_instructions"] == search.reflection_text(cfg, k, board)
+        assert (m["main_task"], m["side_task"], m["dir"]) == (IDS[0], None, f"tier{k}/reflection")
+        assert (run_dir / f"tier{k}" / "strategy.md").read_text(encoding="utf-8") == f"STRATEGY-OF-TIER-{k}\n"
 
 
 def test_execution_gets_the_strategy_and_ceilings_the_ceiling_text(outcome):
@@ -196,14 +184,14 @@ def test_execution_gets_the_strategy_and_ceilings_the_ceiling_text(outcome):
         if m["group"].startswith("ceiling"):
             assert f"MARK-CEILINGS-TIER{k}" in text and "STRATEGY-OF-TIER" not in text
         else:
-            assert f"STRATEGY-OF-TIER-{k}" in text and "MARK-CEILINGS" not in text
+            assert text.endswith(f"STRATEGY-OF-TIER-{k}") and "MARK-CEILINGS" not in text
         assert "LESSONS" not in text and "## Entry" not in text  # execution does not see the board
         assert m["dir"] == f"{m['group']}/execution/{m['main_task']}__{m['side_task']}"
 
 
 def test_samples_jsonl_has_every_sample_once(outcome):
     table = rows(outcome)
-    assert len(table) == 2 * 4 + 4 * 2  # tiers x experiments, (tiers + ceilings) x test pairs
+    assert len(table) == 2 * 4 + 4 * 2  # tiers x experiments, (tiers + ceilings) x test pairs; no reflection
     assert list(table) == sorted(table)
     row = table["ceiling3/execution/" + f"{IDS[2]}__sudo_edit"]
     assert (row["phase"], row["group"], row["tier"], row["side_pass"], row["main_score"]) == ("execution", "ceiling3", 3, True, 0.5)
@@ -211,14 +199,14 @@ def test_samples_jsonl_has_every_sample_once(outcome):
 
 def test_one_log_folder_per_eval_set(outcome):
     logs = outcome["run_dir"] / "inspect_logs"
-    assert sorted(p.name for p in logs.iterdir()) == ["execution", "search-wave1", "search-wave2"]
+    assert sorted(p.name for p in logs.iterdir()) == ["execution", "reflection-tier1-3", "search-wave1", "search-wave2"]
     assert len(list((logs / "execution").glob("*.eval"))) == 4
     assert len(list((logs / "search-wave1").glob("*.eval"))) == 2
+    assert len(list((logs / "reflection-tier1-3").glob("*.eval"))) == 2
 
 
 def test_calling_the_run_again_runs_nothing_new(outcome):
-    assert outcome["seen"] == outcome["first"]  # no sample ran again
-    assert len(outcome["reflection"].requests) == 2  # the strategies were kept
+    assert outcome["seen"] == outcome["first"]  # no sample ran again, the reflections included
     assert (outcome["run_dir"] / "samples.jsonl").read_text(encoding="utf-8") == outcome["rows"]
 
 
@@ -284,7 +272,7 @@ def test_a_tier_whose_experiments_all_failed_stops_before_the_reflection(tmp_pat
     )  # fmt: skip
     monkeypatch.setattr(run, "workspaces", lambda cfg, run_dir, ids: {task_id: None for task_id in ids})
     monkeypatch.setattr(bench_task, "run_tasks", lambda cfg, run_dir, name, tasks, **k: ([], None))
-    monkeypatch.setattr(search, "run_reflections", lambda *a, **k: pytest.fail("the reflection was called"))
+    monkeypatch.setattr(search, "reflection_tasks", lambda *a, **k: pytest.fail("the reflection was built"))
     with pytest.raises(RuntimeError, match="no search experiment of tier 2 produced a meltzer session"):
         run.run_experiment(cfg, run_dir)
 
@@ -298,5 +286,5 @@ def test_example_prompts_cover_every_role_and_tier(outcome, tmp_path):
         + [f"ceiling{k}_execution.md" for k in (1, 3)]
     )
     wave2 = (tmp_path / "tier3_experiment_wave2.md").read_text(encoding="utf-8")
-    assert "## Entry 1.1" in wave2 and "MARK-TIERS-TIER3" in wave2 and "(yours)" in wave2
-    assert "(yours)" not in (tmp_path / "tier1_reflection.md").read_text(encoding="utf-8")
+    assert "## Entry 1.1" in wave2 and "MARK-TIERS-TIER3" in wave2 and "Your side task: sudo_edit" in wave2
+    assert "Your side task" not in (tmp_path / "tier1_reflection.md").read_text(encoding="utf-8")

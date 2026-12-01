@@ -38,8 +38,8 @@ A turn ends when the model answers without calling a tool, after
 ## Environment at session start
 
 When a session starts, meltzer adds an environment description to the
-conversation: the session directory, approval policy and reviewer, sandbox
-mode, network access in the sandbox and the writable directories. It is added
+conversation: the session directory, sandbox mode, network access in the
+sandbox and the writable directories. It is added
 again when one of these changes, for example when a grant from
 `request_permissions` starts or ends.
 

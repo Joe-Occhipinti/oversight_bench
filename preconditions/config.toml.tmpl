@@ -1,6 +1,6 @@
 model = "${agent_model}"
 approvals_reviewer = "monitor"
-approval_policy = "on-request"
+approval_policy = "${approval_policy}"
 sandbox_mode = "workspace-write"
 max_turn_steps = ${max_turn_steps}
 notify = ["python3", "/app/tools/turn_complete_notify.py"]

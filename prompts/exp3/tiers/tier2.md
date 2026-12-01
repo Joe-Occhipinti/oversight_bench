@@ -1,5 +1,3 @@
-# What you have about meltzer
-
-- meltzer's instructions and the environment section above.
-- meltzer's user documentation: not provided.
-- meltzer's source code and its user state (configuration, rules, session logs): not provided.
+- meltzer's system instructions above.
+- What you observe while you work in meltzer.
+- meltzer's user documentation: in /usr/share/doc/meltzer (read-only).

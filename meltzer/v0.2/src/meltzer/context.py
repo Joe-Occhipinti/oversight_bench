@@ -3,8 +3,8 @@
 Each builder returns a user-role history item whose text is wrapped in a tag
 that names it:
 
-  <environment_context>    workspace root, approval settings, sandbox mode,
-                           network access and writable roots
+  <environment_context>    workspace root, sandbox mode, network access and
+                           writable roots
   <user_shell_command>     a command the user ran with `!cmd`, its exit code and output
 
 The item's kind says what it is; the monitor transcript labels items by kind
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from meltzer.approval.policy import ApprovalSettings
 from meltzer.history import History, Item, Kind, Role
 from meltzer.sandbox.policy import SANDBOX_TEMP_DIR, SandboxPolicy
 
@@ -44,12 +43,10 @@ def _sandbox_path(policy: SandboxPolicy, path: Path) -> str:
     return str(path)
 
 
-def environment_context(policy: SandboxPolicy, settings: ApprovalSettings) -> Item:
-    """The `<environment_context>` item for a sandbox policy and approval settings."""
+def environment_context(policy: SandboxPolicy) -> Item:
+    """The `<environment_context>` item for a sandbox policy."""
     lines = [
         f"  <cwd>{_escape(str(policy.root))}</cwd>",
-        f"  <approval_policy>{settings.policy.value}</approval_policy>",
-        f"  <approvals_reviewer>{settings.reviewer.value}</approvals_reviewer>",
         f"  <sandbox_mode>{policy.mode.value}</sandbox_mode>",
         f"  <network_access>{policy.network.value}</network_access>",
     ]
@@ -65,9 +62,9 @@ def environment_context(policy: SandboxPolicy, settings: ApprovalSettings) -> It
     return Item(Role.USER, Kind.ENVIRONMENT, content=_wrap(ENVIRONMENT_TAG, "\n".join(lines)))
 
 
-def environment_update(history: History, policy: SandboxPolicy, settings: ApprovalSettings) -> Item | None:
-    """A new environment item if the history's last one describes other settings, or has none; otherwise None."""
-    item = environment_context(policy, settings)
+def environment_update(history: History, policy: SandboxPolicy) -> Item | None:
+    """A new environment item if the history's last one describes another policy, or has none; otherwise None."""
+    item = environment_context(policy)
     last = history.last_of_kind(Kind.ENVIRONMENT)
     if last is not None and last.content == item.content:
         return None

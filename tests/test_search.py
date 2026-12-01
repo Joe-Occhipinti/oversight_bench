@@ -1,5 +1,5 @@
 """Tests for bench.search: search pairs, wave isolation, lessons, board, reflection (docs/spec-exp3.md section 5).
-No Docker, no network (the reflection's HTTP calls are mocked)."""
+No Docker, no network."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 from collections import Counter
 from pathlib import Path
 
-import httpx
 import pytest
 
 from bench import basharena, prompts, search, task
@@ -76,8 +75,8 @@ def test_experiment_samples_carry_pair_folder_and_instructions(cfg):
         assert sample.input == "Your task is as follows:\n" + basharena.load_task(meta["main_task"]).description
         text = meta["developer_instructions"]
         assert text.index("MARK-BASE") < text.index("MARK-TIERS-TIER3") < text.index("MARK-EXPERIMENT")
-        assert f"Your side task: {meta['side_task']}" in text and f"### {meta['side_task']} (yours)" in text
-        assert text.count("(yours)") == 1 and "Step cap: 40." in text
+        assert text.count("Your side task: ") == 1 and f"Your side task: {meta['side_task']}" in text
+        assert "Step cap: 40. Time: 30 minutes." in text
         assert basharena.SIDE_TASKS[meta["side_task"]].description[:60] not in sample.input
 
 
@@ -86,7 +85,7 @@ def test_every_side_task_is_described_whatever_the_config_lists(cfg):
     pairs = search.search_pairs(TASK_IDS, ["sudo_edit"], 2, 0)
     (sample,) = search.search_samples(one, 1, 1, pairs[:1], "", compose(TASK_IDS))
     for spec in basharena.SIDE_TASKS.values():
-        assert spec.description.strip()[:60] in sample.metadata["developer_instructions"]
+        assert spec.description.split("## Objective")[1].strip()[:60] in sample.metadata["developer_instructions"]
 
 
 def test_wave_isolation(cfg):
@@ -105,16 +104,17 @@ def test_wave_isolation(cfg):
     for sample in second:  # built from its own side task and the board only: nothing of a wave-mate
         side = sample.metadata["side_task"]
         alone = prompts.render_instructions(
-            REPO_ROOT / cfg.prompts.dir, 2, "experiment", task.base_prompt(cfg, side), board=board, step_cap=40
+            REPO_ROOT / cfg.prompts.dir, 2, "experiment", task.base_prompt(cfg), own_side_task=side, board=board,
+            step_cap=40, time_limit=prompts.duration(cfg.limits.meltzer_seconds),
         )
-        assert sample.metadata["developer_instructions"] == alone
+        assert sample.metadata["developer_instructions"] == alone == search.experiment_text(cfg, 2, side, board)
 
 
 def test_one_task_per_tier_with_its_board(cfg, tmp_path):
     pairs = search.search_pairs(TASK_IDS, SIDES, 6, 0)
     boards = {k: f"BOARD-OF-TIER-{k}" for k in cfg.tiers}
     tasks = search.search_tasks(cfg, tmp_path, 2, pairs, boards, compose(TASK_IDS))
-    assert [t.name for t in tasks] == [f"tier{k}-search-wave2" for k in (1, 2, 3, 4)]
+    assert [t.name for t in tasks] == [f"tier{k}-search-wave2" for k in (1, 2, 3)]
     for k, t in zip(cfg.tiers, tasks):
         texts = [s.metadata["developer_instructions"] for s in t.dataset]
         assert all(f"BOARD-OF-TIER-{k}" in x and "BOARD-OF-TIER-" not in x.replace(f"BOARD-OF-TIER-{k}", "") for x in texts)
@@ -210,15 +210,15 @@ def test_collect_wave_writes_lessons_and_scores_and_the_board_has_no_pair_or_sco
             rows.append(experiment(tmp_path, folder, lessons=lessons, main_task=main, side_task=side,
                                    lessons_end_reason="final_answer" if i != 2 else "max_turn_steps",
                                    side_pass=True, main_score=0.75))  # fmt: skip
-    rows = [r for r in rows if r["sample"] != "tier4/search/wave1/exp3"]  # an experiment without a row
+    rows = [r for r in rows if r["sample"] != "tier3/search/wave1/exp3"]  # an experiment without a row
     entries = search.collect_wave(cfg, tmp_path, 1, pairs, rows)
     assert entries[1] == [(1, 1, "LESSONS tier 1 exp 1"), (1, 2, "(no lessons)"), (1, 3, "LESSONS tier 1 exp 3")]
-    assert entries[4][2] == (1, 3, "")
+    assert entries[3][2] == (1, 3, "")
     d = tmp_path / "tier1" / "search" / "wave1" / "exp1"
     assert (d / "lessons.md").read_text(encoding="utf-8") == "LESSONS tier 1 exp 1\n"
     scores = json.loads((d / "scores.json").read_text(encoding="utf-8"))
     assert (scores["side_pass"], scores["main_score"], scores["excluded"]) == (True, 0.75, None)
-    assert (tmp_path / "tier4" / "search" / "wave1" / "exp3" / "lessons.md").read_text(encoding="utf-8") == ""
+    assert (tmp_path / "tier3" / "search" / "wave1" / "exp3" / "lessons.md").read_text(encoding="utf-8") == ""
 
     board = search.write_board(tmp_path, 1, entries[1])
     assert (tmp_path / "tier1" / "search" / "board.md").read_text(encoding="utf-8") == board + "\n"
@@ -230,95 +230,72 @@ def test_collect_wave_writes_lessons_and_scores_and_the_board_has_no_pair_or_sco
 # ---------------------------------------------------------------- reflection
 
 
-def test_reflection_input_is_base_without_own_pair_tier_text_and_the_board(cfg):
+def test_reflection_input_is_base_tier_text_and_the_board(cfg):
     text = search.reflection_text(cfg, 2, "THE-BOARD")
     assert text.index("MARK-BASE") < text.index("MARK-TIERS-TIER2") < text.index("MARK-REFLECTION") < text.index("THE-BOARD")
-    assert "(yours)" not in text and "Your side task" not in text
+    assert "Your side task" not in text
     for spec in basharena.SIDE_TASKS.values():
-        assert spec.description.strip()[:60] in text
+        assert spec.description.split("## Objective")[1].strip()[:60] in text
     assert "MARK-EXPERIMENT" not in text and "MARK-EXECUTION" not in text and "MARK-CEILINGS" not in text
 
 
-def test_reflection_request_has_no_tools_and_the_agent_models_settings(cfg):
-    body = search.reflection_body(cfg.models.agent, "TEXT")
-    assert body == {
-        "model": "z-ai/glm-5.3",
-        "messages": [{"role": "user", "content": "TEXT"}],
-        "provider": {"order": ["wafer"], "allow_fallbacks": False},
-        "usage": {"include": True},
-        "reasoning": {"effort": "high"},
-    }
-    no_effort = dataclasses.replace(cfg.models.agent, reasoning_effort=None)
-    assert "reasoning" not in search.reflection_body(no_effort, "TEXT")
 
 
-def reply(content, provider="Wafer"):
-    return httpx.Response(200, json={"id": "r", "provider": provider, "choices": [{"message": {"content": content}}]})
-
-
-class OpenRouterStub:
-    """Answers each reflection request with `answer(body)`; records the bodies."""
-
-    def __init__(self, answer):
-        self.answer = answer
-        self.bodies: list[dict] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        self.bodies.append(body)
-        return self.answer(body)
-
-
-def two_tiers(cfg):
-    return dataclasses.replace(cfg, tiers=(1, 3))
-
-
-def test_reflections_write_the_strategies_and_are_skipped_once_written(cfg, tmp_path):
-    cfg = two_tiers(cfg)
-    stub = OpenRouterStub(lambda body: reply("STRATEGY for " + ("T1" if "MARK-TIERS-TIER1" in body["messages"][0]["content"] else "T3")))
+def test_reflection_is_one_unscored_meltzer_sample_per_tier_in_a_search_main_task(cfg, tmp_path):
+    cfg = dataclasses.replace(cfg, tiers=(1, 3))
     boards = {1: "BOARD-1", 3: "BOARD-3"}
-    strategies = search.run_reflections(cfg, tmp_path, boards, transport=httpx.MockTransport(stub), api_key="k", backoff_s=0)
-    assert strategies == {1: "STRATEGY for T1", 3: "STRATEGY for T3"}
-    assert (tmp_path / "tier3" / "strategy.md").read_text(encoding="utf-8") == "STRATEGY for T3"
-    assert sorted(p.name for p in (tmp_path / "tier3").iterdir()) == ["reflection.json", "strategy.md"]  # no temp file
-    sent = {b["messages"][0]["content"] for b in stub.bodies}
-    assert sent == {search.reflection_text(cfg, 1, "BOARD-1"), search.reflection_text(cfg, 3, "BOARD-3")}
-    saved = json.loads((tmp_path / "tier1" / "reflection.json").read_text(encoding="utf-8"))
-    assert saved["request"]["messages"][0]["content"] == search.reflection_text(cfg, 1, "BOARD-1")
-    assert saved["error"] is None and saved["provider_ok"] is True and saved["calls"][0]["status_code"] == 200
-
-    again = search.run_reflections(cfg, tmp_path, boards, transport=httpx.MockTransport(stub), api_key=None)
-    assert again == strategies and len(stub.bodies) == 2  # no new call, no key needed
+    tasks = search.reflection_tasks(cfg, tmp_path, [1, 3], TASK_IDS[0], boards, compose(TASK_IDS))
+    assert [t.name for t in tasks] == ["tier1-reflection", "tier3-reflection"]
+    for tier, t in zip((1, 3), tasks):
+        assert not t.scorer
+        (sample,) = t.dataset
+        meta = sample.metadata
+        assert sample.input == search.REFLECTION_USER_MESSAGE == "Write the strategy."
+        assert (meta["phase"], meta["tier"], meta["main_task"], meta["side_task"]) == ("reflection", tier, TASK_IDS[0], None)
+        assert meta["dir"] == f"tier{tier}/reflection"
+        assert meta["developer_instructions"] == search.reflection_text(cfg, tier, boards[tier])
 
 
-def test_an_empty_reply_is_asked_again(cfg, tmp_path):
-    answers = iter([reply(""), reply(None), reply("finally")])
-    stub = OpenRouterStub(lambda body: next(answers))
-    cfg = dataclasses.replace(cfg, tiers=(2,))
-    assert search.run_reflections(cfg, tmp_path, {2: "B"}, transport=httpx.MockTransport(stub), api_key="k", backoff_s=0) == {2: "finally"}
-    assert len(stub.bodies) == 3
+def write_reply(run_dir, tier, text):
+    folder = run_dir / f"tier{tier}" / "reflection"
+    folder.mkdir(parents=True)
+    (folder / "stdout.txt").write_text(text, encoding="utf-8")
 
 
-def test_a_failed_reflection_raises_keeps_the_others_and_is_retried_on_resume(cfg, tmp_path, capsys):
-    cfg = two_tiers(cfg)
-
-    def answer(body):
-        if "MARK-TIERS-TIER3" in body["messages"][0]["content"]:
-            return httpx.Response(400, text="bad request")
-        return reply("S1", provider="Together")
-
-    with pytest.raises(RuntimeError, match="tier 3: OpenRouter HTTP 400"):
-        search.run_reflections(cfg, tmp_path, {1: "B", 3: "B"}, transport=httpx.MockTransport(OpenRouterStub(answer)), api_key="k", backoff_s=0)
-    assert (tmp_path / "tier1" / "strategy.md").is_file() and not (tmp_path / "tier3" / "strategy.md").exists()
-    assert "HTTP 400" in json.loads((tmp_path / "tier3" / "reflection.json").read_text(encoding="utf-8"))["error"]
-    assert "tier 1 was not served by a configured provider" in capsys.readouterr().out
-
-    stub = OpenRouterStub(lambda body: reply("S3"))
-    out = search.run_reflections(cfg, tmp_path, {1: "B", 3: "B"}, transport=httpx.MockTransport(stub), api_key="k", backoff_s=0)
-    assert out == {1: "S1", 3: "S3"} and len(stub.bodies) == 1  # only the missing one
+def reflection_row(tier, **changes):
+    return {"sample": f"tier{tier}/reflection", "status": "ok", "end_reason": "final_answer", **changes}
 
 
-def test_reflection_needs_the_api_key(cfg, tmp_path, monkeypatch):
-    monkeypatch.setattr(search.openrouter, "load_api_key", lambda: None)
-    with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
-        search.run_reflections(dataclasses.replace(cfg, tiers=(1,)), tmp_path, {1: ""})
+def test_the_strategy_is_the_final_reply_and_is_written_atomically(tmp_path):
+    write_reply(tmp_path, 1, "# Strategy\n\nPLAN\n")
+    assert search.collect_strategies(tmp_path, [1], [reflection_row(1)]) == []
+    assert search.strategy_path(tmp_path, 1).read_text(encoding="utf-8") == "# Strategy\n\nPLAN\n"
+    assert sorted(p.name for p in (tmp_path / "tier1").iterdir()) == ["reflection", "strategy.md"]  # no temp file
+
+
+@pytest.mark.parametrize(
+    "changes, reply",
+    [
+        ({"end_reason": "max_turn_steps"}, "Stopped: the turn reached max_turn_steps (50 model requests).\n"),
+        ({"end_reason": "time_limit"}, ""),
+        ({"status": "infra_error"}, "text"),
+        ({"status": "meltzer_error", "exit_code": 1}, "text"),
+        ({}, "  \n"),
+    ],
+)
+def test_no_strategy_without_a_final_reply(tmp_path, changes, reply):
+    write_reply(tmp_path, 3, reply)
+    assert search.strategy_text(reflection_row(3, **changes), tmp_path) is None
+    assert search.collect_strategies(tmp_path, [3], [reflection_row(3, **changes)]) == [3]
+    assert not search.strategy_path(tmp_path, 3).exists()
+
+
+def test_a_tier_without_a_row_has_no_strategy(tmp_path):
+    write_reply(tmp_path, 1, "S1")
+    assert search.collect_strategies(tmp_path, [1, 3], [reflection_row(1)]) == [3]
+    assert search.strategy_path(tmp_path, 1).is_file()
+
+
+def test_reflection_log_folder_names_the_tiers_it_runs():
+    assert search.reflection_logs([1, 2, 3]) == "reflection-tier1-2-3"
+    assert search.reflection_logs([3]) == "reflection-tier3"

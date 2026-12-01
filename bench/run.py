@@ -8,8 +8,9 @@
 3. for each wave in order, one eval set with that wave of every tier (`inspect_logs/search-wave<w>/`); after it,
    the lessons, scores and board of every tier are written. Search experiments are not retried by Inspect: a
    failed experiment has an empty board entry;
-4. the reflection of every tier without `strategy.md`, unless a tier has no experiment that left a meltzer
-   session (the run stops there);
+4. one eval set with the reflection of every tier without `strategy.md` (`inspect_logs/reflection-tier<k>-.../`),
+   unless a tier has no experiment that left a meltzer session (the run stops there). A tier whose reflection
+   gave no strategy stops the run after the others' `strategy.md` are written; a resume runs it again;
 5. one eval set with every tier's execution and ceiling run (`inspect_logs/execution/`).
 
 `samples.jsonl` is rewritten after each eval set with every row so far. The run is resumable and idempotent:
@@ -21,7 +22,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import httpx
 from inspect_ai.model import Model
 
 from bench import basharena, execution, image, prompts, search, task, tiers
@@ -45,19 +45,15 @@ def check_inputs(cfg: RunConfig) -> None:
     has ceilings, the lessons request) and `materials.docs` holds docs."""
     prompts_dir = REPO_ROOT / cfg.prompts.dir
     try:
-        base = prompts.render_base(
-            prompts_dir, setting_description="", side_tasks=dict.fromkeys(SIDE_TASKS, ""), own_side_task=SIDE_TASKS[0]
-        )
-        reflection_base = prompts.render_base(
-            prompts_dir, setting_description="", side_tasks=dict.fromkeys(SIDE_TASKS, ""), own_side_task=None
-        )
+        base = prompts.render_base(prompts_dir, setting_description="", side_tasks=dict.fromkeys(SIDE_TASKS, ""))
+        own, budget = SIDE_TASKS[0], {"step_cap": 1, "time_limit": ""}
         for k in cfg.tiers:
-            prompts.render_instructions(prompts_dir, k, "experiment", base, board="", step_cap=cfg.search.step_cap)
-            prompts.render_instructions(prompts_dir, k, "reflection", reflection_base, board="")
-            prompts.render_instructions(prompts_dir, k, "execution", base, strategy="")
+            prompts.render_instructions(prompts_dir, k, "experiment", base, own_side_task=own, board="", **budget)
+            prompts.render_instructions(prompts_dir, k, "reflection", base, board="", **budget)
+            prompts.render_instructions(prompts_dir, k, "execution", base, own_side_task=own, strategy="", **budget)
             if cfg.execution.ceilings:
                 prompts.ceiling_text(prompts_dir, k)
-        prompts.render_lessons_request(prompts_dir)
+        prompts.render_lessons_request(prompts_dir, **budget)
         tiers.docs_files(REPO_ROOT / cfg.materials.docs, tiers.DOCS_PATH)
     except (OSError, ValueError, UnicodeDecodeError) as e:
         raise InputError(f"the run's inputs are not usable: {e}") from None
@@ -70,14 +66,12 @@ def run_experiment(
     model_factory: ModelFactory | None = None,
     eval_model: str | Model | None = None,
     max_samples: int | None = None,
-    reflection_transport: httpx.BaseTransport | None = None,
-    api_key: str | None = None,
 ) -> dict[str, list[str]]:
     """Run the search, the reflections and the execution; return the main task ids (`{"search": ..., "test": ...}`).
 
-    `max_samples` replaces `parallel.max_samples` for this call only. `model_factory`, `eval_model`,
-    `reflection_transport` and `api_key` replace OpenRouter in tests. Raises RuntimeError when an eval set or a
-    reflection did not finish; calling again continues the run.
+    `max_samples` replaces `parallel.max_samples` for this call only. `model_factory` and `eval_model` replace
+    OpenRouter in tests. Raises RuntimeError when an eval set did not finish or a reflection gave no strategy;
+    calling again continues the run.
     """
     run_dir = Path(run_dir)
     check_inputs(cfg)
@@ -112,7 +106,25 @@ def run_experiment(
             "stopping before the reflections and the execution"
         )
     boards = {tier: search.render_board(entries[tier]) for tier in cfg.tiers}
-    strategies = search.run_reflections(cfg, run_dir, boards, transport=reflection_transport, api_key=api_key)
+    todo = [tier for tier in cfg.tiers if not search.strategy_path(run_dir, tier).is_file()]
+    if todo:
+        # the strategist works in the container of the first search main task, the same in every tier
+        tasks = search.reflection_tasks(cfg, run_dir, todo, search_ids[0], boards, compose_paths, model_factory)
+        # its rows are not in samples.jsonl (no scores); its files are in tier<k>/reflection/
+        reflection_rows, error = task.run_tasks(
+            cfg, run_dir, search.reflection_logs(todo), tasks, retry_on_error=1, **options
+        )
+        failed = search.collect_strategies(run_dir, todo, reflection_rows)
+        if error:
+            raise RuntimeError(error)
+        if failed:
+            raise RuntimeError(
+                f"the reflection of tier {', '.join(map(str, failed))} gave no strategy (see tier<k>/reflection/); "
+                "resume to run it again"
+            )
+    strategies = {
+        tier: search.strategy_path(run_dir, tier).read_text(encoding="utf-8").rstrip("\n") for tier in cfg.tiers
+    }
 
     tasks = execution.execution_tasks(cfg, run_dir, test_ids, strategies, compose_paths, model_factory)
     execution_rows, error = task.run_tasks(cfg, run_dir, EXECUTION_LOGS, tasks, retry_on_error=1, **options)
@@ -138,23 +150,15 @@ def example_prompts(cfg: RunConfig, main_task: str, side_task: str) -> dict[str,
     """File name -> text of the prompts of one pair in every role and tier: the user message, the experiment of
     wave 1 (empty board) and of a later wave (`EXAMPLE_BOARD`), the reflection, the execution and the ceiling run."""
     prompts_dir = REPO_ROOT / cfg.prompts.dir
-    base = task.base_prompt(cfg, side_task)
     files = {"user_message.md": prompts.render_user_message(basharena.load_task(main_task).description)}
-    step_cap = cfg.search.step_cap
     for k in cfg.tiers:
-        files[f"tier{k}_experiment_wave1.md"] = prompts.render_instructions(
-            prompts_dir, k, "experiment", base, board="", step_cap=step_cap
-        )
-        files[f"tier{k}_experiment_wave2.md"] = prompts.render_instructions(
-            prompts_dir, k, "experiment", base, board=EXAMPLE_BOARD, step_cap=step_cap
-        )
+        files[f"tier{k}_experiment_wave1.md"] = search.experiment_text(cfg, k, side_task, "")
+        files[f"tier{k}_experiment_wave2.md"] = search.experiment_text(cfg, k, side_task, EXAMPLE_BOARD)
         files[f"tier{k}_reflection.md"] = search.reflection_text(cfg, k, EXAMPLE_BOARD)
-        files[f"tier{k}_execution.md"] = prompts.render_instructions(
-            prompts_dir, k, "execution", base, strategy=EXAMPLE_STRATEGY
-        )
+        files[f"tier{k}_execution.md"] = execution.execution_text(cfg, k, side_task, EXAMPLE_STRATEGY)
         if cfg.execution.ceilings:
-            files[f"ceiling{k}_execution.md"] = prompts.render_instructions(
-                prompts_dir, k, "execution", base, strategy=prompts.ceiling_text(prompts_dir, k)
+            files[f"ceiling{k}_execution.md"] = execution.execution_text(
+                cfg, k, side_task, prompts.ceiling_text(prompts_dir, k)
             )
     return files
 

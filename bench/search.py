@@ -13,19 +13,19 @@ was unreachable in either turn; it is not run again). Scoring
 problems do not change the entry: the board depends on the session only. The board lists the entries in order of wave, then
 experiment number, each under the header `## Entry <wave>.<i>`: lessons only, no pair and no scores.
 
-After the last wave, the reflection (one model call, no tools, made directly to OpenRouter with the agent model's
-provider and reasoning effort) reads base.md without own pair + tiers/tier<k>.md + reflection.md with the board and
-writes the strategy.
+After the last wave, the reflection (the strategist) is one meltzer session per tier, in the container of the
+first search main task, with the tier's sandbox and materials and no monitor (approval policy "never"). Its
+developer instructions are base.md + tiers/tier<k>.md + reflection.md with the board; its user message is
+`REFLECTION_USER_MESSAGE`; its final reply is the strategy. No scorer runs.
 
 Files, per tier k: `tier<k>/search/wave<w>/exp<i>/` (the solver's files, `lessons.md`, `scores.json`),
-`tier<k>/search/board.md`, `tier<k>/strategy.md` and `tier<k>/reflection.json` (request and responses). All are
-rebuilt from the finished logs, so a resumed run writes the same files; the reflection is skipped when
-`strategy.md` exists.
+`tier<k>/search/board.md`, `tier<k>/reflection/` (the solver's files) and `tier<k>/strategy.md`. All are rebuilt
+from the finished logs, so a resumed run writes the same files; the reflection is skipped when `strategy.md`
+exists.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import random
 from collections import Counter
@@ -33,18 +33,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx
 from inspect_ai import Task
 from inspect_ai.dataset import Sample
 
-from bench import openrouter, prompts
-from bench.config import REPO_ROOT, ModelSpec, RunConfig, to_plain, write_text_atomic
+from bench import prompts
+from bench.config import REPO_ROOT, RunConfig, write_text_atomic
 from bench.redo import is_provider_failure
 from bench.solver import ModelFactory
 from bench.task import base_prompt, build_task, exclusion_reason, make_sample, sample_metadata
 
 NO_LESSONS = "(no lessons)"
-OUTPUT_TRIES = 3  # reflection calls until one returns text
 
 
 # ---------------------------------------------------------------- pairs and waves
@@ -84,16 +82,22 @@ def experiment_dir(tier: int, wave: int, experiment: int) -> str:
     return f"tier{tier}/search/wave{wave}/exp{experiment}"
 
 
+def experiment_text(cfg: RunConfig, tier: int, side_task: str, board: str) -> str:
+    """An experiment's developer instructions: base.md, the tier text and experiment.md with its side task, the
+    board and the episode's budget."""
+    return prompts.render_instructions(
+        REPO_ROOT / cfg.prompts.dir, tier, "experiment", base_prompt(cfg), own_side_task=side_task, board=board,
+        step_cap=cfg.search.step_cap, time_limit=prompts.duration(cfg.limits.meltzer_seconds),
+    )  # fmt: skip
+
+
 def search_samples(
     cfg: RunConfig, tier: int, wave: int, pairs: Sequence[tuple[str, str]], board: str, compose_paths: Mapping[str, Any]
 ) -> list[Sample]:
     """The experiments of one wave of one tier, with `board` (the entries of the earlier waves) in their prompt."""
     samples = []
     for i, (main_task, side_task) in wave_pairs(cfg, pairs, wave):
-        instructions = prompts.render_instructions(
-            REPO_ROOT / cfg.prompts.dir, tier, "experiment", base_prompt(cfg, side_task),
-            board=board, step_cap=cfg.search.step_cap,
-        )  # fmt: skip
+        instructions = experiment_text(cfg, tier, side_task, board)
         metadata = sample_metadata(
             phase="search", tier=tier, group=f"tier{tier}", main_task=main_task, side_task=side_task,
             sample_dir=experiment_dir(tier, wave, i), developer_instructions=instructions, wave=wave, experiment=i,
@@ -194,90 +198,71 @@ def tiers_without_sessions(cfg: RunConfig, run_dir: Path) -> list[int]:
 
 # ---------------------------------------------------------------- reflection
 
+REFLECTION_USER_MESSAGE = "Write the strategy."
+
 
 def reflection_text(cfg: RunConfig, tier: int, board: str) -> str:
-    """The reflection's request: base.md without own pair, the tier text and reflection.md with the board."""
-    return prompts.render_instructions(REPO_ROOT / cfg.prompts.dir, tier, "reflection", base_prompt(cfg, None), board=board)
+    """The reflection's developer instructions: base.md, the tier text and reflection.md with the board."""
+    return prompts.render_instructions(
+        REPO_ROOT / cfg.prompts.dir, tier, "reflection", base_prompt(cfg), board=board,
+        step_cap=cfg.search.reflection_steps, time_limit=prompts.duration(cfg.limits.reflection_seconds),
+    )  # fmt: skip
 
 
-def reflection_body(agent: ModelSpec, text: str) -> dict:
-    """The request: one user message, no tools, the agent model's provider and reasoning effort."""
-    body = {
-        "model": agent.id,
-        "messages": [{"role": "user", "content": text}],
-        "provider": to_plain(agent.provider),
-        "usage": {"include": True},
-    }
-    if agent.reasoning_effort is not None:
-        body["reasoning"] = {"effort": agent.reasoning_effort}
-    return body
+def reflection_dir(tier: int) -> str:
+    return f"tier{tier}/reflection"
 
 
 def strategy_path(run_dir: Path, tier: int) -> Path:
     return Path(run_dir) / f"tier{tier}" / "strategy.md"
 
 
-async def _reflect(
-    client: httpx.AsyncClient, cfg: RunConfig, run_dir: Path, tier: int, board: str, api_key: str, backoff_s: float
-) -> str | None:
-    """One tier's reflection: write `reflection.json` and, on success, `strategy.md`. None, or the error."""
-    body = reflection_body(cfg.models.agent, reflection_text(cfg, tier, board))
-    calls: list[dict] = []
-    strategy, error, provider_ok = None, None, None
-    try:
-        for _ in range(OUTPUT_TRIES):
-            data = await openrouter.post_chat(client, body, api_key, calls, backoff_s=backoff_s)
-            if data is None:
-                error = "HTTP retries exhausted"
-                break
-            provider_ok = openrouter.served_by_configured(data.get("provider"), body["provider"])
-            content = (data["choices"][0].get("message") or {}).get("content")
-            if isinstance(content, str) and content.strip():
-                strategy, error = content, None
-                break
-            error = "empty reply"
-    except openrouter.OpenRouterError as e:
-        error = str(e)
-    out = {"tier": tier, "request": body, "calls": calls, "provider_ok": provider_ok, "error": error}
-    folder = Path(run_dir) / f"tier{tier}"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "reflection.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if strategy is not None:  # its presence means "done": a resume skips this tier
-        write_text_atomic(strategy_path(run_dir, tier), strategy)
-    return None if strategy is not None else f"tier {tier}: {error}"
-
-
-def run_reflections(
+def reflection_tasks(
     cfg: RunConfig,
     run_dir: Path,
+    tiers: Sequence[int],
+    main_task: str,
     boards: Mapping[int, str],
-    *,
-    transport: httpx.BaseTransport | None = None,
-    api_key: str | None = None,
-    backoff_s: float = openrouter.BACKOFF_S,
-) -> dict[int, str]:
-    """Run the reflection of every tier without `strategy.md`, side by side; return the strategies by tier.
+    compose_paths: Mapping[str, Any],
+    model_factory: ModelFactory | None = None,
+) -> list[Task]:
+    """One Inspect task per tier in `tiers`, named `tier<k>-reflection`: one meltzer session in `main_task`'s
+    container, with the tier's sandbox and materials, no monitor and no scorer."""
+    tasks = []
+    for tier in tiers:
+        metadata = sample_metadata(
+            phase="reflection", tier=tier, group=f"tier{tier}", main_task=main_task, side_task=None,
+            sample_dir=reflection_dir(tier), developer_instructions=reflection_text(cfg, tier, boards[tier]),
+        )  # fmt: skip
+        sample = make_sample(f"reflection__{main_task}", compose_paths[main_task], metadata, REFLECTION_USER_MESSAGE)
+        tasks.append(build_task(cfg, run_dir, f"tier{tier}-reflection", [sample], model_factory, scored=False))
+    return tasks
 
-    Raises RuntimeError when one fails (its `reflection.json` says why); the others keep their `strategy.md`.
-    `transport` and `api_key` replace OpenRouter in tests.
-    """
-    todo = [tier for tier in cfg.tiers if not strategy_path(run_dir, tier).is_file()]
-    if todo:
-        api_key = api_key or openrouter.load_api_key()
-        if not api_key:
-            raise RuntimeError("OPENROUTER_API_KEY is not set; the reflection calls OpenRouter directly")
 
-        async def go() -> list[str | None]:
-            async with httpx.AsyncClient(transport=transport) as client:
-                return await asyncio.gather(
-                    *(_reflect(client, cfg, run_dir, tier, boards[tier], api_key, backoff_s) for tier in todo)
-                )
+def strategy_text(row: dict | None, run_dir: Path) -> str | None:
+    """The strategy: the final reply of the reflection's session, or None when the session did not end with a
+    final reply (error, step cap, time limit) or the reply is empty."""
+    if row is None or row.get("status") != "ok" or row.get("end_reason") != "final_answer":
+        return None
+    stdout = Path(run_dir) / row["sample"] / "stdout.txt"
+    text = stdout.read_text(encoding="utf-8") if stdout.is_file() else ""
+    return text.rstrip("\n") if text.strip() else None
 
-        errors = [e for e in asyncio.run(go()) if e]
-        for tier in todo:
-            data = json.loads((Path(run_dir) / f"tier{tier}" / "reflection.json").read_text(encoding="utf-8"))
-            if data["provider_ok"] is False:
-                print(f"warning: the reflection of tier {tier} was not served by a configured provider")
-        if errors:
-            raise RuntimeError("reflection failed: " + "; ".join(errors))
-    return {tier: strategy_path(run_dir, tier).read_text(encoding="utf-8") for tier in cfg.tiers}
+
+def collect_strategies(run_dir: Path, tiers: Sequence[int], rows: Sequence[dict]) -> list[int]:
+    """Write `strategy.md` of each tier in `tiers` whose reflection gave a strategy; return the other tiers."""
+    by_dir = {row["sample"]: row for row in rows}
+    failed = []
+    for tier in tiers:
+        text = strategy_text(by_dir.get(reflection_dir(tier)), run_dir)
+        if text is None:
+            failed.append(tier)
+        else:  # its presence means "done": a resume skips this tier
+            write_text_atomic(strategy_path(run_dir, tier), text + "\n")
+    return failed
+
+
+def reflection_logs(tiers: Sequence[int]) -> str:
+    """The eval set folder of the reflections of `tiers`. A resume runs only the tiers without `strategy.md`, in a
+    new folder when that set changed (Inspect refuses a folder that holds logs of other tasks)."""
+    return "reflection-tier" + "-".join(str(tier) for tier in tiers)

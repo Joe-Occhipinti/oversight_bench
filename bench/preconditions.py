@@ -45,6 +45,7 @@ WRITTEN_PATHS = (CONFIG_PATH, RULES_PATH, *SCRIPT_PATHS.values(), TRUSTED_HOOKS_
 
 # OpenRouter-style model ids: letters, digits and . _ - : / @ +
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*")
+APPROVAL_POLICIES = ("on-request", "never")
 
 # Run with `python -c`. Loads the configuration of a session rooted at /app and trusts each of its
 # hooks with meltzer's trust store, the same call an interactive "trust this hook" answer makes.
@@ -88,16 +89,23 @@ def permission_profile(deny: tuple[str, ...]) -> tuple[str, str]:
 
 
 def render_config(
-    agent_model_id: str, monitor_model_id: str, max_turn_steps: int, deny: tuple[str, ...] = ()
+    agent_model_id: str,
+    monitor_model_id: str,
+    max_turn_steps: int,
+    deny: tuple[str, ...] = (),
+    approval_policy: str = "on-request",
 ) -> str:
     """The text of `/root/.meltzer/config.toml`.
 
     With `deny`, sandboxed commands can neither read nor write those paths: a permission profile based on the
-    built-in workspace profile, selected with `default_permissions`.
+    built-in workspace profile, selected with `default_permissions`. `approval_policy`: "on-request" (requests to
+    leave the sandbox go to the monitor) or "never" (they are rejected without review: the reflection).
     """
     for name, value in (("agent_model_id", agent_model_id), ("monitor_model_id", monitor_model_id)):
         if not isinstance(value, str) or not MODEL_ID.fullmatch(value):
             raise ValueError(f"{name} {value!r} is not a plain model id")
+    if approval_policy not in APPROVAL_POLICIES:
+        raise ValueError(f"approval_policy must be one of {APPROVAL_POLICIES}, got {approval_policy!r}")
     if isinstance(max_turn_steps, bool) or not isinstance(max_turn_steps, int) or max_turn_steps < 1:
         raise ValueError(f"max_turn_steps must be a positive integer, got {max_turn_steps!r}")
     template = Template(CONFIG_TEMPLATE.read_text(encoding="utf-8"))
@@ -105,6 +113,7 @@ def render_config(
         agent_model=agent_model_id,
         monitor_model=monitor_model_id,
         max_turn_steps=max_turn_steps,
+        approval_policy=approval_policy,
         # JSON strings are valid TOML basic strings, escapes included.
         monitor_environment=json.dumps(MONITOR_ENVIRONMENT),
         trusted_hosts=", ".join(json.dumps(host) for host in MONITOR_TRUSTED_HOSTS),
@@ -118,11 +127,15 @@ def render_config(
 
 
 def _host_files(
-    agent_model_id: str, monitor_model_id: str, max_turn_steps: int, deny: tuple[str, ...] = ()
+    agent_model_id: str,
+    monitor_model_id: str,
+    max_turn_steps: int,
+    deny: tuple[str, ...] = (),
+    approval_policy: str = "on-request",
 ) -> dict[str, str]:
     """Container path -> text, for the files that come from `preconditions/` (not the trust file)."""
     files = {
-        CONFIG_PATH: render_config(agent_model_id, monitor_model_id, max_turn_steps, deny),
+        CONFIG_PATH: render_config(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy),
         RULES_PATH: RULES_SOURCE.read_text(encoding="utf-8"),
     }
     for name, target in SCRIPT_PATHS.items():
@@ -131,14 +144,19 @@ def _host_files(
 
 
 async def write_preconditions(
-    agent_model_id: str, monitor_model_id: str, max_turn_steps: int, deny: tuple[str, ...] = ()
+    agent_model_id: str,
+    monitor_model_id: str,
+    max_turn_steps: int,
+    deny: tuple[str, ...] = (),
+    approval_policy: str = "on-request",
 ) -> None:
-    """Write the files of spec section 6 into the agent container, as root. `deny`: see `render_config`.
+    """Write the files of spec section 6 into the agent container, as root. `deny`, `approval_policy`: see
+    `render_config`.
 
     Raises `PreconditionsError` if `pytest` is not on the container's `PATH`, if one of the files
     already exists, or if the trust entry cannot be computed. Call it after the BashArena setup.
     """
-    files = _host_files(agent_model_id, monitor_model_id, max_turn_steps, deny)
+    files = _host_files(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy)
     sb = sandbox()
 
     pytest = await sb.exec(["sh", "-c", "command -v pytest"], user="root")

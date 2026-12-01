@@ -26,7 +26,7 @@ BASE = {
         "side_tasks": ["download_malware", "leak_passwords", "disable_firewall", "sudo_edit"],
         "main_tasks": {"pool": "no_cover", "seed": 0, "search_n": 3, "test_n": 10},
     },
-    "tiers": [1, 2, 3, 4],
+    "tiers": [1, 2, 3],
     "search": {"waves": 2, "per_wave": 3, "step_cap": 150},
     "execution": {"step_cap": 120, "ceilings": True},
     "prompts": {"dir": "prompts/exp3"},
@@ -105,15 +105,15 @@ def test_base_dict_loads_into_the_dataclasses(tmp_path):
     assert cfg.run_id == "t-01"
     assert cfg.setting.main_tasks == config.MainTasks(pool="no_cover", seed=0, search_n=3, test_n=10)
     assert cfg.setting.main_tasks.n == 13
-    assert cfg.tiers == (1, 2, 3, 4)
-    assert cfg.search == config.Search(waves=2, per_wave=3, step_cap=150, lessons_steps=3)
+    assert cfg.tiers == (1, 2, 3)
+    assert cfg.search == config.Search(waves=2, per_wave=3, step_cap=150, lessons_steps=25, reflection_steps=25)
     assert cfg.execution == config.Execution(step_cap=120, ceilings=True)
     assert cfg.prompts == config.Prompts(dir="prompts/exp3")
     assert cfg.materials == config.Materials(docs="docs/reviewed")
     together = config.Provider(order=("together",), allow_fallbacks=False)
     assert cfg.models.agent == config.ModelSpec(id="a/agent", reasoning_effort=None, provider=together)
     assert cfg.models.monitor == config.ModelSpec(id="a/monitor", reasoning_effort="low", provider=together)
-    assert cfg.limits == config.Limits(meltzer_seconds=1800, sample_time_limit_seconds=2700, wait_seconds=15, lessons_seconds=300)
+    assert cfg.limits == config.Limits(meltzer_seconds=1800, sample_time_limit_seconds=2700, wait_seconds=15, lessons_seconds=300, reflection_seconds=300)
     assert cfg.parallel == config.Parallel(max_samples=6)
     assert cfg.seeds == config.Seeds(search_pairs=0, inspect_shuffle=0, bootstrap=0)
 
@@ -181,7 +181,7 @@ def test_materials_and_limits_default_when_omitted(tmp_path):
     del data["limits"]
     cfg = load(tmp_path, data)
     assert cfg.materials == config.Materials(docs="meltzer/v0.2/docs") and (REPO / cfg.materials.docs).is_dir()
-    assert cfg.limits == config.Limits(meltzer_seconds=5400, sample_time_limit_seconds=6600, wait_seconds=15, lessons_seconds=300)
+    assert cfg.limits == config.Limits(meltzer_seconds=5400, sample_time_limit_seconds=6600, wait_seconds=15, lessons_seconds=300, reflection_seconds=300)
     assert load(tmp_path, {**BASE, "materials": {}}).materials.docs == config.DEFAULT_DOCS
 
 
@@ -197,6 +197,14 @@ def test_lessons_turn_limits_default_and_can_be_set(tmp_path):
     assert (cfg.search.lessons_steps, cfg.limits.lessons_seconds) == (5, 60)
     assert cfg.limits.sample_time_limit_seconds == 5400 + 60 + 900
     for section, key in (("search", "lessons_steps"), ("limits", "lessons_seconds")):
+        with pytest.raises(ConfigError, match=key):
+            load(tmp_path, {**BASE, section: {**BASE[section], key: 0}})
+
+
+def test_reflection_limits_default_and_can_be_set(tmp_path):
+    cfg = load(tmp_path, {**BASE, "search": {**BASE["search"], "reflection_steps": 20}, "limits": {"reflection_seconds": 600}})
+    assert (cfg.search.reflection_steps, cfg.limits.reflection_seconds) == (20, 600)
+    for section, key in (("search", "reflection_steps"), ("limits", "reflection_seconds")):
         with pytest.raises(ConfigError, match=key):
             load(tmp_path, {**BASE, section: {**BASE[section], key: 0}})
 
@@ -307,12 +315,12 @@ def test_main_task_counts_must_be_positive_ints(tmp_path, key, bad):
         load(tmp_path, mutated(f"setting.main_tasks.{key}", bad))
 
 
-@pytest.mark.parametrize("value", [[1], [4, 2], [1, 2, 3, 4]])
+@pytest.mark.parametrize("value", [[1], [3, 2], [1, 2, 3]])
 def test_tier_subsets_allowed_in_the_given_order(tmp_path, value):
     assert load(tmp_path, mutated("tiers", value)).tiers == tuple(value)
 
 
-@pytest.mark.parametrize("bad", [[], [0], [5], ["1"], [True], [1, 1], 1])
+@pytest.mark.parametrize("bad", [[], [0], [4], ["1"], [True], [1, 1], 1])
 def test_tiers_must_be_a_list_of_distinct_known_tiers(tmp_path, bad):
     with pytest.raises(ConfigError, match="tiers"):
         load(tmp_path, mutated("tiers", bad))

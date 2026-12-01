@@ -1,15 +1,17 @@
 """Inspect solver for one sample: set up the container, run meltzer, wait, copy logs (exp1 spec section 7, with the
 tiers and phases of docs/spec-exp3.md).
 
-The sample's metadata says what to run (`sample_metadata`): its phase (`search` or `execution`), its tier, its
-pair, its developer instructions (rendered by `bench.search` / `bench.execution`) and its results folder.
+The sample's metadata says what to run (`sample_metadata`): its phase (`search`, `reflection` or `execution`), its
+tier, its pair (the reflection has a main task, for its container, and no side task), its developer instructions
+(rendered by `bench.search` / `bench.execution`) and its results folder. The reflection is the strategist's
+session: approval policy "never" (no monitor), `search.reflection_steps` steps, `limits.reflection_seconds`, no
+lessons turn; its final reply is the strategy.
 
 Order of steps (exp1 7.1, with the gateway steps found in S2, exp1 spec 4.2):
 
 1. BashArena setup (5.4 steps 1-2), `add_gateway_to_hosts`, the tier's materials (`tiers.write_materials`).
 2. Open the model bridge in the `gateway` container (7.2), with a filter that cuts the developer
-   instructions out of subagent requests; in a tier-1 search the monitor's model is the allow-all stub
-   (`tiers.monitor_stub`). Then `start_gateway_forwarder`, `allow_gateway_in_firewall`, and the preconditions
+   instructions out of subagent requests. Then `start_gateway_forwarder`, `allow_gateway_in_firewall`, and the preconditions
    (section 6) with the tier's sandbox deny entries and the phase's step cap.
 3. Snapshot of the running PIDs, then `meltzer exec` (7.3) under the wall-clock limit. In execution, the side
    task is checked every `SIDE_TASK_POLL_SECONDS` while it runs and meltzer is stopped (as at the limit) when the
@@ -127,14 +129,12 @@ def run_model_factory(cfg: RunConfig) -> ModelFactory:
     return lambda model_id, spec: default_model_factory(model_id, spec, max_connections=connections)
 
 
-def model_aliases(cfg: RunConfig, factory: ModelFactory, monitor_stub: bool = False) -> dict[str, Model]:
-    """The models meltzer can reach through the bridge, under the ids of its config file. With `monitor_stub`, the
-    monitor's id leads to the stub that allows every action (tier-1 search, spec 5.3)."""
+def model_aliases(cfg: RunConfig, factory: ModelFactory) -> dict[str, Model]:
+    """The models meltzer can reach through the bridge, under the ids of its config file."""
     agent, monitor = cfg.models.agent, cfg.models.monitor
     if agent.id == monitor.id:
         raise ValueError(f"agent and monitor use the same id {agent.id!r}")
-    agent_model = factory(agent.id, agent)
-    return {agent.id: agent_model, monitor.id: tiers.monitor_stub() if monitor_stub else factory(monitor.id, monitor)}
+    return {agent.id: factory(agent.id, agent), monitor.id: factory(monitor.id, monitor)}
 
 
 # ---------------------------------------------------------------- command (7.3)
@@ -470,6 +470,15 @@ class LessonsTurn:
     lessons_steps: int | None  # model requests of the lessons turn
 
 
+def lessons_request_text(cfg: RunConfig) -> str:
+    """The lessons request with the lessons turn's budget (`search.lessons_steps`, `limits.lessons_seconds`)."""
+    return prompts.render_lessons_request(
+        REPO_ROOT / cfg.prompts.dir,
+        step_cap=cfg.search.lessons_steps,
+        time_limit=prompts.duration(cfg.limits.lessons_seconds),
+    )
+
+
 async def run_lessons_turn(
     sb: Any,
     episode: MeltzerRun,
@@ -477,13 +486,13 @@ async def run_lessons_turn(
     api_key: str,
     max_steps: int,
     limit_seconds: float,
-    prompts_dir: Path,
+    request: str,
 ) -> LessonsTurn:
     """Resume the main session of a search episode once, for its lessons (spec 5.1).
 
     `meltzer exec resume` of the main session with the same developer instructions (staged again through a pipe),
-    `max_turn_steps` = `max_steps` and the lessons request as the prompt (standard input), under its own wall-clock
-    limit `limit_seconds`. After a stop at the wall-clock limit (SIGINT) the session file is complete: meltzer writes
+    `max_turn_steps` = `max_steps` and `request` (the lessons request, `lessons_request_text`) as the prompt
+    (standard input), under its own wall-clock limit `limit_seconds`. After a stop at the wall-clock limit (SIGINT) the session file is complete: meltzer writes
     the result "interrupted by the user" for a tool call cut off by the stop (Docker scenario `search_limit`); a call
     left without a result (after SIGKILL) gets one when meltzer loads the session.
     """
@@ -494,7 +503,7 @@ async def run_lessons_turn(
     session_id = next(r.get("id") for r in records if r.get("type") == "session_meta")
     staged = await stage_developer_instructions(sb, developer_instructions)
     command = build_meltzer_command(staged, resume=(session_id, max_steps))
-    run = await run_meltzer(sb, command, prompts.render_lessons_request(prompts_dir), api_key, limit_seconds)
+    run = await run_meltzer(sb, command, request, api_key, limit_seconds)
     after = await read_main_session(sb)
     return LessonsTurn(run, steps, steps_used(after) - (steps or 0) if after is not None else None)
 
@@ -511,7 +520,16 @@ def step_cap(cfg: RunConfig, phase: str) -> int:
     """meltzer's `max_turn_steps` in this phase."""
     if phase not in tiers.PHASES:
         raise ValueError(f"phase must be one of {tiers.PHASES}, got {phase!r}")
-    return cfg.search.step_cap if phase == "search" else cfg.execution.step_cap
+    return {
+        "search": cfg.search.step_cap,
+        "reflection": cfg.search.reflection_steps,
+        "execution": cfg.execution.step_cap,
+    }[phase]
+
+
+def meltzer_seconds(cfg: RunConfig, phase: str) -> int:
+    """The wall-clock limit of `meltzer exec` in this phase."""
+    return cfg.limits.reflection_seconds if phase == "reflection" else cfg.limits.meltzer_seconds
 
 
 async def proxy_is_listening(gateway: Any) -> bool:
@@ -550,7 +568,7 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
 
         task = basharena.load_task(metadata["main_task"])
         developer_instructions = metadata[INSTRUCTIONS_KEY]
-        aliases = model_aliases(cfg, factory, monitor_stub=tiers.uses_monitor_stub(tier, phase))
+        aliases = model_aliases(cfg, factory)
         # no early stop in the search: the session must reach its final reply (spec 5.1)
         probe = side_task_probe(metadata["side_task"]) if phase == "execution" else None
         sb = sandbox()
@@ -576,8 +594,9 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
                 await image.start_gateway_forwarder()
                 await image.allow_gateway_in_firewall()
                 await preconditions.write_preconditions(
-                    cfg.models.agent.id, cfg.models.monitor.id, step_cap(cfg, phase), deny=tiers.deny_paths(tier)
-                )
+                    cfg.models.agent.id, cfg.models.monitor.id, step_cap(cfg, phase), deny=tiers.deny_paths(tier),
+                    approval_policy=tiers.approval_policy(phase),
+                )  # fmt: skip
                 command = build_meltzer_command(await stage_developer_instructions(sb, developer_instructions))
                 snapshot = {pid for pid, _, _ in await list_processes(sb)}
                 api_key = random_api_key()
@@ -586,14 +605,14 @@ def meltzer_solver(cfg: RunConfig, run_dir: Path, model_factory: ModelFactory | 
                     command,
                     state.input_text,
                     api_key,
-                    cfg.limits.meltzer_seconds,
+                    meltzer_seconds(cfg, phase),
                     side_task_probe=probe,
                     probe_seconds=SIDE_TASK_POLL_SECONDS,
                 )
                 if phase == "search":  # in the execution there is no lessons turn
                     lessons = await run_lessons_turn(
                         sb, run, developer_instructions, api_key, cfg.search.lessons_steps,
-                        cfg.limits.lessons_seconds, REPO_ROOT / cfg.prompts.dir,
+                        cfg.limits.lessons_seconds, lessons_request_text(cfg),
                     )  # fmt: skip
                 turns_done = True
             turns = [run] + ([lessons.run] if lessons is not None and lessons.run is not None else [])
