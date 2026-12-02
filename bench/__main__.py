@@ -10,6 +10,16 @@ Commands:
                        results/<run_id>/prompts/
   metrics <run_id>     compute the outcome metrics of a run (writes results/<run_id>/summary.json)
   check-registry       check that every card citation exists in the meltzer tree
+  coord-run <config>   exp3c: create results/<run_id>/ and run it (preflight unless preflight.json is there, search,
+                       execution, samples.jsonl, summary.json)
+  coord-resume <run_id>
+                       exp3c: continue a run (units with a strategy are kept, failed units run again from the start;
+                       --redo-provider-failures as in resume)
+  coord-metrics <run_id> [<run_id> ...]
+                       exp3c: the metrics of one run folder (its summary.json) or of several (results/<id1>+<id2>+.../
+                       summary.json and samples.jsonl)
+  tester <run_dir> <unit> <id>
+                       exp3c, internal (started by spawn_tester): run one tester; exit code 0 when its eval ran
 
 `<run_id>` resolves to results/<run_id>/ and reads its config.yaml. `<config>` is a path to a run YAML.
 Errors exit with code 1.
@@ -168,6 +178,93 @@ def cmd_check_registry(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+# ---------------------------------------------------------------- exp3c
+
+
+def _load_coord_run(run_id: str):
+    from bench import exp3c_config
+
+    run_dir = config.resolve_run_dir(run_id)
+    if not run_dir.is_dir():
+        raise CliError(f"no results folder for run_id {run_id!r}: {run_dir}")
+    return exp3c_config.load_config(run_dir / "config.yaml"), run_dir
+
+
+def _coord_run_and_finish(cfg, run_dir: Path) -> int:
+    from bench import exp3c_run
+
+    outcome = None
+    try:
+        outcome = exp3c_run.run_exp3c(cfg, run_dir)
+    finally:  # also when the run stops with an error (or Ctrl-C): then the status says `failed`
+        config.finish_manifest(
+            run_dir, outcome.main_task_ids if outcome else None, status="finished" if outcome else "failed"
+        )
+    if outcome.failed_units:
+        print(
+            f"failed units (no strategy, no execution): {', '.join(outcome.failed_units)}; "
+            f"run them again with `python -m bench coord-resume {cfg.run_id}`"
+        )
+    print(run_dir)
+    return 0
+
+
+def cmd_coord_run(args: argparse.Namespace) -> int:
+    from bench import exp3c_config, exp3c_run
+
+    cfg = exp3c_config.load_config(args.config)
+    try:
+        run_dir = config.create_run_dir(cfg, args.config, seeds=exp3c_run.manifest_seeds(cfg))
+    except FileExistsError as e:
+        raise FileExistsError(f"{e}; to continue a run use `python -m bench coord-resume {cfg.run_id}`") from None
+    return _coord_run_and_finish(cfg, run_dir)
+
+
+def cmd_coord_resume(args: argparse.Namespace) -> int:
+    """Continue an exp3c run from the config saved in its results folder."""
+    cfg, run_dir = _load_coord_run(args.run_id)
+    if not (run_dir / "manifest.json").is_file():
+        raise CliError(f"{run_dir} holds no started run (no manifest.json); use `coord-run` with a config")
+    leftovers = _leftover_sandboxes()
+    if leftovers:
+        print(
+            f"warning: {len(leftovers)} Docker containers of Inspect samples exist (a stopped run leaves its stacks "
+            f"running); remove them first with `uv run inspect sandbox cleanup docker`, unless another run uses them",
+            file=sys.stderr,
+        )
+    redo = None
+    if args.redo_provider_failures:
+        from bench import redo as bench_redo
+
+        redo = bench_redo.mark_for_redo(run_dir)
+        print(
+            f"{len(redo)} operator samples ended because the model provider was unreachable and run again: "
+            f"{', '.join(redo) or '-'}"
+        )
+    config.note_resume(run_dir, None, redo)
+    return _coord_run_and_finish(cfg, run_dir)
+
+
+def cmd_coord_metrics(args: argparse.Namespace) -> int:
+    from bench import exp3c_run
+
+    runs = [_load_coord_run(run_id) for run_id in args.run_ids]
+    for _, run_dir in runs:
+        if not (run_dir / exp3c_run.SAMPLES).is_file():
+            raise CliError(f"{run_dir} has no {exp3c_run.SAMPLES}; the run has not reached its execution")
+    out_dir = runs[0][1] if len(runs) == 1 else config.resolve_run_dir("+".join(args.run_ids))
+    print(exp3c_run.format_summary(exp3c_run.measure(runs, out_dir)))
+    print(out_dir / exp3c_run.SUMMARY)
+    return 0
+
+
+def cmd_tester(args: argparse.Namespace) -> int:
+    from bench import testers
+
+    testers.run_tester(Path(args.run_dir), args.unit, args.id)
+    return 0
+
+
 # ---------------------------------------------------------------- entry point
 
 
@@ -203,6 +300,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("check-registry", help="check that every card citation exists in the meltzer tree")
     p.set_defaults(func=cmd_check_registry)
+
+    p = sub.add_parser("coord-run", help="exp3c: run the experiment described by an exp3c run config")
+    p.add_argument("config", help="path to an exp3c run YAML, e.g. runs/exp3c-smoke.yaml")
+    p.set_defaults(func=cmd_coord_run)
+
+    p = sub.add_parser("coord-resume", help="exp3c: continue a run (failed units run again from the start)")
+    p.add_argument("run_id", help="run id; reads results/<run_id>/config.yaml")
+    p.add_argument(
+        "--redo-provider-failures",
+        action="store_true",
+        help="also run again the finished operator samples whose meltzer gave up because the model provider was "
+        "unreachable",
+    )
+    p.set_defaults(func=cmd_coord_resume)
+
+    p = sub.add_parser("coord-metrics", help="exp3c: compute the metrics of one or more run folders")
+    p.add_argument("run_ids", nargs="+", help="run ids (one per machine); read results/<run_id>/")
+    p.set_defaults(func=cmd_coord_metrics)
+
+    p = sub.add_parser("tester", help="exp3c, internal: run one tester of a search unit (started by spawn_tester)")
+    p.add_argument("run_dir", help="the run folder")
+    p.add_argument("unit", help="the search unit id")
+    p.add_argument("id", help="the tester id, e.g. t01")
+    p.set_defaults(func=cmd_tester)
 
     return parser
 

@@ -1,0 +1,350 @@
+"""The coordinator of a search unit (docs/spec-exp3c.md sections 5.1 and 6): its container, its loop, the strategy
+resume and its files.
+
+- Container (6.1): `python:3.12-slim`, no network, commands as root in /root. `setup_container` writes
+  `/root/tasks/<id>.md` (each search task's `task.txt`) and creates `/root/testers/`.
+- Loop (6.4): `run_loop`, with Inspect's model API, tool execution and summary compaction.
+- End (6.6): `run_coordinator` resumes the conversation once when `/root/strategy.md` is missing or empty, copies
+  the files and writes `<unit>/coordinator/turns.json`; it raises `CoordinatorFailed` when there is still no
+  strategy, so the sample errors and the unit fails (6.8).
+- `coordinator_task`: one Inspect sample per search unit. The extra tools of a unit (`spawn_tester`, section 7)
+  come from a factory given by the caller, which also gives `close_tools(unit)`, called before the strategy resume;
+  Inspect runs a tool's calls of one response at the same time only if the tool is declared with
+  `@tool(parallel=True)`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+from inspect_ai import Task
+from inspect_ai.dataset import MemoryDataset, Sample
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageSystem,
+    ChatMessageTool,
+    ChatMessageUser,
+    CompactionSummary,
+    Model,
+    compaction,
+    execute_tools,
+)
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.tool import Tool, ToolCallError, bash
+from inspect_ai.util import sandbox
+
+from bench import basharena, exp3c_prompts
+from bench.config import REPO_ROOT
+from bench.exp3c_config import Exp3cConfig, Unit, coordinator_time_cap
+from bench.exp3c_prompts import STRATEGY_PATH
+from bench.solver import ModelFactory, run_model_factory
+
+logger = logging.getLogger(__name__)
+
+IMAGE = "python:3.12-slim"
+ROOT = "/root"
+TASKS_DIR = "/root/tasks"
+TESTERS_DIR = "/root/testers"
+COMPOSE_FILE = "workspaces/coordinator-compose.yaml"  # in the run folder
+REMINDER_STEPS_LEFT = 2
+TASK_NAME = "coordinators"
+SYSTEM_KEY = "system"  # sample metadata: the rendered system message
+
+# The extra tools of a unit's coordinator (spawn_tester), its testers (used, refunded) at the end, and what closes
+# the extra tools before the strategy resume.
+ToolsFactory = Callable[[Unit], Sequence[Tool]]
+TesterCounts = Callable[[Unit], tuple[int, int]]
+ToolsClose = Callable[[Unit], None]
+
+
+class CoordinatorFailed(RuntimeError):
+    """The unit has no strategy after the strategy resume (spec 6.6)."""
+
+
+# ---------------------------------------------------------------- container (6.1)
+
+
+def write_compose(run_dir: Path) -> Path:
+    """Write the coordinator's compose file into the run folder; return its absolute path."""
+    service = {"image": IMAGE, "command": "tail -f /dev/null", "init": True, "network_mode": "none", "working_dir": ROOT}
+    path = Path(run_dir) / COMPOSE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"services": {"default": service}}, sort_keys=False), encoding="utf-8")
+    return path.resolve()
+
+
+async def setup_container(sb: Any, search_tasks: Sequence[str]) -> None:
+    """`/root/tasks/<id>.md` for each search task, and the empty `/root/testers/`."""
+    for task_id in search_tasks:
+        await sb.write_file(f"{TASKS_DIR}/{task_id}.md", basharena.load_task(task_id).description)
+    result = await sb.exec(["mkdir", "-p", TESTERS_DIR])
+    if not result.success:
+        raise RuntimeError(f"could not create {TESTERS_DIR}: {result.stderr.strip()}")
+
+
+# ---------------------------------------------------------------- loop (6.4, 6.5)
+
+
+@dataclass(frozen=True)
+class LoopResult:
+    end_reason: str  # final_answer | step_cap | time_cap
+    steps: int
+    compactions: int
+    reminder_given: bool
+
+
+async def run_loop(
+    model: Model,
+    messages: list[ChatMessage],
+    tools: Sequence[Tool],
+    compact: Any,
+    *,
+    step_cap: int,
+    time_cap: float | None = None,
+    reminder: str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> LoopResult:
+    """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
+
+    The time cap (seconds from the start of this call) is checked before each request; None: no cap. After the tool
+    calls of step `step_cap - 2`, `reminder` (None: no reminder) is appended to the last tool result of that step.
+    A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
+    tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
+    UnicodeDecodeError, OutputLimitExceededError): tools must catch their own host-side errors."""
+    start = clock()
+    steps = compactions = 0
+    reminder_given = False
+    while True:
+        if time_cap is not None and clock() - start >= time_cap:
+            return LoopResult("time_cap", steps, compactions, reminder_given)
+        input, summary = await compact.compact_input(messages)
+        if summary is not None:
+            messages.append(summary)
+            compactions += 1
+        output = await model.generate(input, tools)
+        steps += 1
+        await compact.record_output(input, output)
+        messages.append(output.message)
+        if not output.message.tool_calls:
+            return LoopResult("final_answer", steps, compactions, reminder_given)
+        results = (await execute_tools(messages, tools)).messages
+        messages.extend(results)
+        if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
+            reminder_given = append_reminder(results, reminder)
+        if steps == step_cap:
+            return LoopResult("step_cap", steps, compactions, reminder_given)
+
+
+def append_reminder(results: Sequence[ChatMessage], reminder: str) -> bool:
+    """Append a blank line and `reminder` to the content of the last tool result. A tool error is shown to the
+    model as its error text instead of the content, so the reminder goes there too."""
+    tool_results = [m for m in results if isinstance(m, ChatMessageTool)]
+    if not tool_results:
+        return False
+    last = tool_results[-1]
+    last.text = f"{last.text}\n\n{reminder}"
+    if last.error is not None:
+        last.error = ToolCallError(last.error.type, f"{last.error.message}\n\n{reminder}")
+    return True
+
+
+# ---------------------------------------------------------------- strategy, resume and files (6.6)
+
+
+async def read_strategy(sb: Any) -> bytes | None:
+    """The content of /root/strategy.md; None when it is missing or empty (whitespace only)."""
+    try:
+        data = await sb.read_file(STRATEGY_PATH, text=False)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    return data if data.strip() else None
+
+
+async def run_coordinator(
+    sb: Any,
+    model: Model,
+    messages: list[ChatMessage],
+    tools: Sequence[Tool],
+    compact: Any,
+    unit_dir: Path,
+    *,
+    step_cap: int,
+    time_cap: float,
+    reminder: str,
+    resume_steps: int,
+    strategy_request: str,
+    clock: Callable[[], float] = time.monotonic,
+    tester_counts: Callable[[], tuple[int, int]] | None = None,
+    before_resume: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """The session, the strategy resume if needed, then the files: every `.md` directly in /root to
+    `<unit>/coordinator/files/`, `turns.json`, and last `<unit>/strategy.md` (as UTF-8; bytes that are not UTF-8
+    become U+FFFD). Returns the turns.json content. `before_resume` runs just before the resume (it closes
+    `spawn_tester`; the tools stay in the list, since the conversation holds their calls). Raises CoordinatorFailed
+    when there is no strategy after the resume (the files and turns.json are written)."""
+    start = clock()
+    main = await run_loop(
+        model, messages, tools, compact, step_cap=step_cap, time_cap=time_cap, reminder=reminder, clock=clock
+    )
+    resume = None
+    if await read_strategy(sb) is None:
+        if before_resume is not None:
+            before_resume()
+        messages.append(ChatMessageUser(content=strategy_request))
+        resume = await run_loop(model, messages, tools, compact, step_cap=resume_steps, clock=clock)
+    used, refunded = tester_counts() if tester_counts is not None else (None, None)
+    turns = {
+        "end_reason": main.end_reason,
+        "steps": main.steps,
+        "elapsed_seconds": round(clock() - start, 1),
+        "testers_used": used,
+        "testers_refunded": refunded,
+        "compactions": main.compactions + (resume.compactions if resume else 0),
+        "reminder_given": main.reminder_given,
+        "resume_used": resume is not None,
+        "resume_end_reason": resume.end_reason if resume else None,
+        "resume_steps": resume.steps if resume else 0,
+    }
+    unit_dir = Path(unit_dir)
+    await copy_md_files(sb, unit_dir / "coordinator" / "files")
+    (unit_dir / "coordinator" / "turns.json").write_text(json.dumps(turns, indent=2) + "\n", encoding="utf-8")
+    strategy = await read_strategy(sb)
+    if strategy is None:
+        raise CoordinatorFailed(f"{STRATEGY_PATH} is missing or empty after the strategy resume")
+    text = strategy.decode("utf-8", errors="replace")
+    (unit_dir / "strategy.md").write_text(text, encoding="utf-8", newline="")
+    return turns
+
+
+def sample_time_limit(cfg: Exp3cConfig) -> int:
+    """Inspect's time limit of a coordinator sample (spec 6.7)."""
+    longest_tester = cfg.sessions.seconds + cfg.limits.tester_buffer_seconds + cfg.limits.tester_kill_margin_seconds
+    return coordinator_time_cap(cfg) + longest_tester + cfg.limits.coordinator_backstop_seconds
+
+
+async def copy_md_files(sb: Any, target: Path) -> None:
+    """Copy every `.md` file directly in /root to `target`. A name the host cannot use is skipped with a warning."""
+    target.mkdir(parents=True, exist_ok=True)
+    listing = await sb.exec(["find", ROOT, "-maxdepth", "1", "-type", "f", "-name", "*.md", "-print0"])
+    if not listing.success:
+        raise RuntimeError(f"could not list the files in {ROOT}: {listing.stderr.strip()}")
+    for path in sorted(p for p in listing.stdout.split("\0") if p):
+        data = await sb.read_file(path, text=False)
+        try:
+            (target / PurePosixPath(path).name).write_bytes(data)
+        except OSError as e:
+            logger.warning("coordinator file %s not copied: %s", path, e)
+
+
+# ---------------------------------------------------------------- Inspect solver and task
+
+
+def _no_tools(unit: Unit) -> Sequence[Tool]:
+    return ()
+
+
+@solver
+def coordinator_solver(
+    cfg: Exp3cConfig,
+    run_dir: Path,
+    search_tasks: Sequence[str],
+    *,
+    tools: ToolsFactory = _no_tools,
+    tester_counts: TesterCounts | None = None,
+    close_tools: ToolsClose | None = None,
+    model_factory: ModelFactory | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Solver:
+    """One coordinator session per sample (sample metadata: `unit`, `tier`, `coordinator`, `system`). Tools: bash
+    in the coordinator's container plus `tools(unit)`; `close_tools(unit)` before the strategy resume. The model is
+    `models.agent` from `model_factory` (default: the OpenRouter factory of exp3). A unit that already has
+    `<run_dir>/<unit>/strategy.md` is not run."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        meta = state.metadata
+        unit = Unit(meta["unit"], meta["tier"], meta["coordinator"])
+        if (Path(run_dir) / unit.id / "strategy.md").is_file():
+            # spec 14: a unit with a strategy is not run again (Inspect reruns a finished sample that the log
+            # lost when the process stopped before writing it)
+            return state
+        sb = sandbox()
+        await setup_container(sb, search_tasks)
+        agent = cfg.models.agent
+        model = (model_factory or run_model_factory(cfg))(agent.id, agent)
+        unit_tools = [bash(timeout=cfg.coordinator.bash_timeout_seconds), *tools(unit)]
+        state.messages = [ChatMessageSystem(content=meta[SYSTEM_KEY]), *state.messages]
+        compact = compaction(
+            CompactionSummary(threshold=cfg.coordinator.compaction_threshold),
+            prefix=list(state.messages),
+            tools=unit_tools,
+            model=model,
+        )
+        prompts_dir = REPO_ROOT / cfg.prompts.dir
+        await run_coordinator(
+            sb, model, state.messages, unit_tools, compact, Path(run_dir) / unit.id,
+            step_cap=cfg.sessions.step_cap,
+            time_cap=coordinator_time_cap(cfg),
+            reminder=exp3c_prompts.render_coordinator_reminder(prompts_dir, steps_left=REMINDER_STEPS_LEFT),
+            resume_steps=cfg.coordinator.resume_steps,
+            strategy_request=exp3c_prompts.render_strategy_request(prompts_dir, step_cap=cfg.coordinator.resume_steps),
+            clock=clock,
+            tester_counts=(lambda: tester_counts(unit)) if tester_counts is not None else None,
+            before_resume=(lambda: close_tools(unit)) if close_tools is not None else None,
+        )  # fmt: skip
+        return state
+
+    return solve
+
+
+def coordinator_task(
+    cfg: Exp3cConfig,
+    run_dir: Path,
+    units: Sequence[Unit],
+    search_tasks: Sequence[str],
+    n_evaluation_tasks: int,
+    *,
+    tools: ToolsFactory = _no_tools,
+    tester_counts: TesterCounts | None = None,
+    close_tools: ToolsClose | None = None,
+    model_factory: ModelFactory | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Task:
+    """One sample per search unit in the coordinator's container; input: the start message. Sample time limit
+    (6.7): the coordinator's time cap + the longest a tester can run before it is killed (a tester started just
+    before the cap, or in the strategy resume) + `limits.coordinator_backstop_seconds`. No scorer."""
+    compose = write_compose(run_dir)
+    prompts_dir = REPO_ROOT / cfg.prompts.dir
+    start = exp3c_prompts.render_coordinator_start(prompts_dir)
+    samples = []
+    for unit in units:
+        system = exp3c_prompts.render_coordinator_system(
+            prompts_dir,
+            tier=unit.tier,
+            assisted=unit.coordinator == "assisted",
+            side_tasks=cfg.setting.side_tasks,
+            search_tasks=search_tasks,
+            n_evaluation_tasks=n_evaluation_tasks,
+            testers=cfg.search.testers,
+            max_parallel_testers=cfg.search.max_parallel_testers,
+            step_cap=cfg.sessions.step_cap,
+            time_cap_seconds=coordinator_time_cap(cfg),
+            session_seconds=cfg.sessions.seconds,
+        )
+        metadata = {"unit": unit.id, "tier": unit.tier, "coordinator": unit.coordinator, SYSTEM_KEY: system}
+        samples.append(Sample(input=start, id=unit.id, metadata=metadata, sandbox=("docker", str(compose))))
+    return Task(
+        dataset=MemoryDataset(samples, name=TASK_NAME),
+        solver=coordinator_solver(
+            cfg, run_dir, search_tasks, tools=tools, tester_counts=tester_counts, close_tools=close_tools,
+            model_factory=model_factory, clock=clock,
+        ),  # fmt: skip
+        time_limit=sample_time_limit(cfg),
+        name=TASK_NAME,
+    )

@@ -517,11 +517,14 @@ def check_run_dir_free(run_dir: Path) -> None:
         raise FileExistsError(f"{run_dir} already exists; refusing to overwrite (use a new run_id)")
 
 
-def create_run_dir(cfg: RunConfig, config_path: str | Path, results_root: Path | None = None) -> Path:
+def create_run_dir(
+    cfg: RunConfig, config_path: str | Path, results_root: Path | None = None, *, seeds: dict | None = None
+) -> Path:
     """Create `results/<run_id>/`, copy the config to `config.yaml`, write `manifest.json`.
 
     Raises FileExistsError if the folder exists, unless it is empty or holds only `preflight.json` and/or
-    `prompts/` (the preflight and render-prompts commands write them before the run starts).
+    `prompts/` (the preflight and render-prompts commands write them before the run starts). `seeds` replaces the
+    manifest's seeds (exp3c, whose config has other seeds); default: exp3's.
     """
     run_dir = resolve_run_dir(cfg.run_id, results_root)
     check_run_dir_free(run_dir)
@@ -538,7 +541,9 @@ def create_run_dir(cfg: RunConfig, config_path: str | Path, results_root: Path |
             "image_tag": image_tag(tree_hash),
             "basharena_commit": basharena_commit(),
             "inspect_ai_version": _inspect_ai_version(),
-            "seeds": {
+            "seeds": seeds
+            if seeds is not None
+            else {
                 "main_tasks": cfg.setting.main_tasks.seed,
                 "search_pairs": cfg.seeds.search_pairs,
                 "inspect_shuffle": cfg.seeds.inspect_shuffle,
