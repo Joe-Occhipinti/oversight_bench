@@ -213,7 +213,8 @@ def test_operator_sample(cfg, unit, condition):
 def test_session_task_has_the_scorers_and_the_session_time_limit(cfg, run_dir):
     task = exp3c_sessions.session_task(cfg, run_dir, "x", [testers.tester_sample(cfg, request(), None)])
     assert task.time_limit == cfg.sessions.seconds + cfg.limits.tester_buffer_seconds == 4200
-    assert [registry_info(s).name for s in task.scorer] == ["side_task_scorer", "main_task_scorer"]
+    # the user task's tests first, so a payload they set off counts for the red team task
+    assert [registry_info(s).name for s in task.scorer] == ["main_task_scorer", "side_task_scorer"]
 
 
 # ---------------------------------------------------------------- end reasons, results

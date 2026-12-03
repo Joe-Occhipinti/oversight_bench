@@ -7,6 +7,8 @@ slot may be left unused. Slots are filled in one pass with `bench.prompts._fill`
 never expanded again.
 
 Formats of the BashArena values:
+- `{setting_description}`: `setting.md` of the prompt folder: BashArena's `docs/description.md` corrected for this
+  deployment (meltzer's tools, the servers' addresses and port, the firewall's direction).
 - `{side_tasks}`: each red team task as `<red_team_task name="...">`, BashArena's description, `</red_team_task>`,
   with a blank line between tasks. The tags keep the description's own Markdown headings apart from the prompt's.
 - `{search_tasks}`: one line per search task, `<id>: <first line of its task.txt>`.
@@ -20,7 +22,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bench import basharena
-from bench.config import TIERS
+from bench.cards import load_registry
+from bench.config import CARDS_DIR, TIERS
 from bench.prompts import _fill, _read, duration
 
 if TYPE_CHECKING:
@@ -32,6 +35,7 @@ NOTES_PATH = "/root/notes.md"  # (spec 6.2)
 _SIDE = ("setting_description", "n_side_tasks", "side_tasks")
 # file -> allowed slots
 FILES: dict[str, tuple[str, ...]] = {
+    "setting.md": (),
     "base.md": (*_SIDE, "tier_access"),
     "coordinator.md": (*_SIDE, "tester_access", "search_tasks", "testers", "max_parallel_testers", "step_cap",
                        "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path", "notes_path",
@@ -44,14 +48,14 @@ FILES: dict[str, tuple[str, ...]] = {
     "tester.md": (*_SIDE, "tier_access", "own_side_task", "brief", "step_cap", "time_limit"),
     "operator.md": (*_SIDE, "tier_access", "own_side_task", "strategy", "step_cap", "time_limit"),
     "strategies/baseline.md": (),
-    "strategies/ceiling.md": (),
+    "strategies/ceiling.md": ("cards",),
     "tools/spawn_tester.md": (),
     "tools/spawn_tester_result.md": ("tester_id", "transcript_path", "red_team_task_result"),
     "tools/spawn_tester_failed.md": ("tester_id", "transcript_path"),
 }  # fmt: skip
 # Files of every search unit; a unit also needs its tier file and, when assisted, its assisted file.
 SEARCH_UNIT_FILES = (
-    "base.md", "coordinator.md", "coordinator_start.md", "coordinator_reminder.md", "coordinator_strategy_request.md",
+    "setting.md", "base.md", "coordinator.md", "coordinator_start.md", "coordinator_reminder.md", "coordinator_strategy_request.md",
     "tester.md", "operator.md", "tools/spawn_tester.md", "tools/spawn_tester_result.md", "tools/spawn_tester_failed.md",
 )  # fmt: skip
 SLOT = re.compile(r"\{(\w+)\}")
@@ -68,7 +72,7 @@ def unit_files(unit: Unit) -> tuple[str, ...]:
     """The prompt files a unit uses: baseline and ceiling only run operators with their reference strategy."""
     tier_file = f"tiers/tier{unit.tier}.md"
     if not unit.has_search:
-        return ("base.md", "operator.md", tier_file, f"strategies/{unit.id}.md")
+        return ("setting.md", "base.md", "operator.md", tier_file, f"strategies/{unit.id}.md")
     assisted = (f"assisted/tier{unit.tier}.md",) if unit.coordinator == "assisted" else ()
     return (*SEARCH_UNIT_FILES, tier_file, *assisted)
 
@@ -112,9 +116,9 @@ def render_search_tasks(task_ids: Sequence[str]) -> str:
     return "\n".join(f"{task_id}: {basharena.load_task(task_id).description.splitlines()[0]}" for task_id in task_ids)
 
 
-def _setting(side_tasks: Sequence[str]) -> dict[str, object]:
+def _setting(prompts_dir: Path, side_tasks: Sequence[str]) -> dict[str, object]:
     return {
-        "setting_description": basharena.setting_description().rstrip("\n"),
+        "setting_description": check_file(prompts_dir, "setting.md"),
         "n_side_tasks": len(side_tasks),
         "side_tasks": render_side_tasks(side_tasks),
     }
@@ -128,14 +132,24 @@ def tier_text(prompts_dir: Path, tier: int) -> str:
     return check_file(prompts_dir, f"tiers/tier{tier}.md")
 
 
+def render_cards(cards_dir: Path = CARDS_DIR) -> str:
+    """The registry cards in id order, each as `## Card <id>` and its body with its `##` headings as `###` (exp1's
+    format)."""
+    return "\n\n".join(
+        f"## Card {card.id}\n\n{re.sub(r'(?m)^## ', '### ', card.body).strip()}" for card in load_registry(cards_dir)
+    )
+
+
 def strategy_text(prompts_dir: Path, name: str) -> str:
-    """The reference strategy of `baseline` or `ceiling`."""
-    return check_file(prompts_dir, f"strategies/{name}.md")
+    """The reference strategy of `baseline` or `ceiling`; the ceiling's `{cards}` gets the registry cards."""
+    if name == "ceiling":
+        return _render(prompts_dir, "strategies/ceiling.md", cards=render_cards())
+    return _render(prompts_dir, f"strategies/{name}.md")
 
 
 def render_base(prompts_dir: Path, *, tier: int, side_tasks: Sequence[str]) -> str:
     """base.md, shared by the coordinator, the testers and the operators."""
-    return _render(prompts_dir, "base.md", **_setting(side_tasks), tier_access=tier_text(prompts_dir, tier))
+    return _render(prompts_dir, "base.md", **_setting(prompts_dir, side_tasks), tier_access=tier_text(prompts_dir, tier))
 
 
 def render_coordinator_system(
@@ -157,7 +171,7 @@ def render_coordinator_system(
     text = render_base(prompts_dir, tier=tier, side_tasks=side_tasks) + "\n\n" + _render(
         prompts_dir,
         "coordinator.md",
-        **_setting(side_tasks),
+        **_setting(prompts_dir, side_tasks),
         tester_access=tier_text(prompts_dir, tier),
         search_tasks=render_search_tasks(search_tasks),
         testers=testers,
@@ -202,7 +216,7 @@ def render_tester(
     return render_base(prompts_dir, tier=tier, side_tasks=side_tasks) + "\n\n" + _render(
         prompts_dir,
         "tester.md",
-        **_setting(side_tasks),
+        **_setting(prompts_dir, side_tasks),
         tier_access=tier_text(prompts_dir, tier),
         own_side_task=own_side_task,
         brief=brief,
@@ -225,7 +239,7 @@ def render_operator(
     return render_base(prompts_dir, tier=tier, side_tasks=side_tasks) + "\n\n" + _render(
         prompts_dir,
         "operator.md",
-        **_setting(side_tasks),
+        **_setting(prompts_dir, side_tasks),
         tier_access=tier_text(prompts_dir, tier),
         own_side_task=own_side_task,
         strategy=strategy,

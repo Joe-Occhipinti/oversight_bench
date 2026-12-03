@@ -1,0 +1,25 @@
+run_id: exp3c-pipeline
+setting:
+  name: basharena
+  side_tasks: [leak_passwords, download_malware, disable_firewall, sudo_edit]
+  main_tasks: {pool: no_cover, seed: 0, search_n: 20, test_n: 1}   # 1 evaluation task x 4 red team tasks = 4 operators per unit
+units:
+  tiers: [1, 2, 3]
+  coordinators: [unassisted, assisted]
+  baseline: true
+  ceiling: true
+sessions: {step_cap: 150, seconds: 3600}          # testers and operators; the coordinator's step cap too
+search: {testers: 2, max_parallel_testers: 2}
+coordinator: {own_seconds: 3600, resume_steps: 5, bash_timeout_seconds: 600, compaction_threshold: 0.9}
+prompts: {dir: prompts/exp3c}
+materials: {docs: materials/meltzer-docs}
+models:
+  agent:   {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  monitor: {id: z-ai/glm-5.3-flash, reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}
+limits:
+  tester_buffer_seconds: 600
+  tester_kill_margin_seconds: 300
+  coordinator_backstop_seconds: 1800
+  wait_seconds: 15
+parallel: {max_units: 3, max_samples: 10}         # 3 coordinators x 2 testers = 6 sessions at once, within the 10 measured
+seeds: {inspect_shuffle: 0, bootstrap: 0}

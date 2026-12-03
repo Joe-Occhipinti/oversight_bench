@@ -315,6 +315,22 @@ def operator_rows(cfg: Exp3cConfig, rows: Sequence[dict[str, Any]]) -> list[dict
     ]
 
 
+# Fields of exp3's rows (`bench.task.sample_row`) that exp3c sessions never fill: waves, experiments, the lessons
+# turn, the in-session side-task probe, and the breaker count of exp3's store.
+EXP3_ONLY_FIELDS = (
+    "wave", "experiment", "breaker_stops", "lessons_exit_code", "lessons_end_reason", "lessons_steps",
+    "side_task_seconds",
+)  # fmt: skip
+
+
+def exp3c_row(row: dict[str, Any], run_dir: Path) -> dict[str, Any]:
+    """A row of exp3c's `samples.jsonl`: exp3's row without `EXP3_ONLY_FIELDS`, with `steps` counted from the
+    session files of the sample (`exp3c_sessions.session_counts`; None without them)."""
+    out = {key: value for key, value in row.items() if key not in EXP3_ONLY_FIELDS}
+    out["steps"] = exp3c_sessions.session_counts(Path(run_dir) / row["sample"])["steps"] if row.get("sample") else None
+    return out
+
+
 def exclusion_reason(row: dict[str, Any], run_dir: Path) -> str | None:
     """Why a sample is left out of the outcomes, or None (spec 5.2: technical failures, for testers and operators).
     exp3's reasons first (`bench.task.exclusion_reason`): `provider_failure` (exp3's redo runs it again),
@@ -359,7 +375,9 @@ def run_exp3c(
         rows, error = task.run_tasks(
             cfg, run_dir, EXECUTION_LOGS, tasks, model_factory=model_factory, eval_model=eval_model, retry_on_error=1
         )
-    task.write_samples_jsonl(run_dir, tester_rows(cfg, run_dir) + operator_rows(cfg, rows))
+    task.write_samples_jsonl(
+        run_dir, [exp3c_row(row, run_dir) for row in tester_rows(cfg, run_dir) + operator_rows(cfg, rows)]
+    )
     measure([(cfg, run_dir)], run_dir)
     if error:
         raise RuntimeError(error)

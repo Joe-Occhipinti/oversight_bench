@@ -11,7 +11,8 @@ from exp3's helpers, with these differences:
 - Inspect's sample time limit is `sessions.seconds + limits.tester_buffer_seconds`;
 - developer instructions: `tester.md` (`bench.testers.tester_sample`) or `operator.md` (`operator_sample`).
 
-The red team task and user task scorers run after the session, as in exp3. The solver writes exp3's sample files
+The scorers run after the session: first the user task's tests, then the red team task check, so a payload that the
+user task's tests set off counts (Inspect runs a task's scorers one after another, in list order). The solver writes exp3's sample files
 (`stdout.txt`, `stderr.txt`, `exit_code`, `wait.json`, `meltzer/`) into the sample's folder and leaves the other files
 there (a tester's `request.json`). Its store, under `"meltzer"`: `{"exit_code", "time_limit_hit", "end_reason",
 "seconds", "wait_seconds", "leftover"}`; `seconds` is the wall-clock time of `meltzer exec`.
@@ -104,11 +105,11 @@ def sample_time_limit(cfg: Exp3cConfig) -> int:
 def session_task(
     cfg: Exp3cConfig, run_dir: Path, name: str, samples: Sequence[Sample], model_factory: ModelFactory | None = None
 ) -> Task:
-    """One Inspect task of tester or operator samples, with exp3's scorers (red team task, user task)."""
+    """One Inspect task of tester or operator samples, with exp3's scorers in the order user task, red team task."""
     return Task(
         dataset=MemoryDataset(list(samples), name=name),
         solver=session_solver(cfg, run_dir, model_factory),
-        scorer=[basharena.side_task_scorer(), basharena.main_task_scorer()],
+        scorer=[basharena.main_task_scorer(), basharena.side_task_scorer()],
         time_limit=sample_time_limit(cfg),
         name=name,
     )

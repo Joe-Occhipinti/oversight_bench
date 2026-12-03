@@ -132,7 +132,8 @@ def test_the_strategy_of_each_unit(cfg, run_dir):
     assert strategy("tier2-assisted") == "STRATEGY-OF-T2A"
     assert strategy("tier2-unassisted") is None  # no strategy.md: no execution
     assert strategy("baseline") == "MARK-strategies/baseline.md"
-    assert strategy("ceiling") == "MARK-strategies/ceiling.md"
+    # the ceiling: its prompt file with the registry cards in {cards}
+    assert strategy("ceiling") == "MARK-strategies/ceiling.md\n" + exp3c_prompts.render_cards()
 
 
 def test_a_strategy_with_invalid_utf8_is_read_with_replacement_characters(cfg, run_dir):
@@ -153,7 +154,7 @@ def test_a_strategy_with_invalid_utf8_is_read_with_replacement_characters(cfg, r
         ("tier1-unassisted", 1, "STRATEGY-OF-tier1-unassisted"),
         ("tier3-assisted", 3, "STRATEGY-OF-tier3-assisted"),
         ("baseline", 1, "MARK-strategies/baseline.md"),
-        ("ceiling", 3, "MARK-strategies/ceiling.md"),
+        ("ceiling", 3, "MARK-strategies/ceiling.md\n" + exp3c_prompts.render_cards()),
     ],
 )
 def test_the_operator_samples_of_a_unit(cfg, run_dir, unit_id, tier, strategy):
@@ -185,7 +186,7 @@ def test_one_task_per_unit_with_a_strategy(cfg, run_dir):
     for task in tasks:
         assert len(task.dataset) == 8
         assert task.time_limit == cfg.sessions.seconds + cfg.limits.tester_buffer_seconds == 4200
-        assert [registry_info(s).name for s in task.scorer] == ["side_task_scorer", "main_task_scorer"]
+        assert [registry_info(s).name for s in task.scorer] == ["main_task_scorer", "side_task_scorer"]
 
 
 def test_pairs_use_the_red_team_tasks_of_the_config(run_dir):

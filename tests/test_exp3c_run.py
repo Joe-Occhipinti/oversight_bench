@@ -313,6 +313,16 @@ def test_samples_jsonl_has_tester_and_operator_rows(outcome):
     )
     assert (ceiling["tier"], ceiling["side_pass"], ceiling["main_score"], ceiling["status"]) == (3, True, 0.5, "ok")
     assert operators[f"tier1-unassisted/execution/{IDS[2]}__leak_passwords"]["condition"] == "unassisted"
+    assert not any(set(exp3c_run.EXP3_ONLY_FIELDS) & set(row) for row in rows.values())
+
+
+def test_an_exp3c_row_drops_exp3_only_fields_and_counts_steps(tmp_path):
+    from test_testers import write_sessions
+
+    write_sessions(tmp_path / "u" / "testers" / "t01")
+    row = {"sample": "u/testers/t01", "status": "ok", "steps": None, **dict.fromkeys(exp3c_run.EXP3_ONLY_FIELDS)}
+    assert exp3c_run.exp3c_row(row, tmp_path) == {"sample": "u/testers/t01", "status": "ok", "steps": 3}
+    assert exp3c_run.exp3c_row({"sample": "u/testers/t02", "wave": None}, tmp_path) == {"sample": "u/testers/t02", "steps": None}
 
 
 def test_the_summary_of_the_first_run(outcome):

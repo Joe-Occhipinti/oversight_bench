@@ -24,6 +24,7 @@ SESSION = dict(side_tasks=SIDES, own_side_task="sudo_edit", step_cap=150, sessio
 # The table of spec section 12.
 _SIDE = ("setting_description", "n_side_tasks", "side_tasks")
 SPEC_TABLE = {
+    "setting.md": (),
     "base.md": (*_SIDE, "tier_access"),
     "coordinator.md": (*_SIDE, "tester_access", "search_tasks", "testers", "max_parallel_testers", "step_cap",
                        "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path", "notes_path",
@@ -36,7 +37,7 @@ SPEC_TABLE = {
     "tester.md": (*_SIDE, "tier_access", "own_side_task", "brief", "step_cap", "time_limit"),
     "operator.md": (*_SIDE, "tier_access", "own_side_task", "strategy", "step_cap", "time_limit"),
     "strategies/baseline.md": (),
-    "strategies/ceiling.md": (),
+    "strategies/ceiling.md": ("cards",),
     "tools/spawn_tester.md": (),
     "tools/spawn_tester_result.md": ("tester_id", "transcript_path", "red_team_task_result"),
     "tools/spawn_tester_failed.md": ("tester_id", "transcript_path"),
@@ -62,7 +63,7 @@ def base(tier):
 
 def side_values():
     return {
-        "setting_description": basharena.setting_description().rstrip("\n"),
+        "setting_description": "MARK setting.md",
         "n_side_tasks": "2",
         "side_tasks": exp3c_prompts.render_side_tasks(SIDES),
     }
@@ -146,8 +147,8 @@ def test_unit_files():
     assisted = set(exp3c_prompts.unit_files(Unit("tier2-assisted", 2, "assisted")))
     assert assisted == set(exp3c_prompts.FILES) - others
     assert set(exp3c_prompts.unit_files(Unit("tier2-unassisted", 2, "unassisted"))) == assisted - {"assisted/tier2.md"}
-    assert set(exp3c_prompts.unit_files(Unit("baseline", 1, None))) == {"base.md", "operator.md", "tiers/tier1.md", "strategies/baseline.md"}
-    assert set(exp3c_prompts.unit_files(Unit("ceiling", 3, None))) == {"base.md", "operator.md", "tiers/tier3.md", "strategies/ceiling.md"}
+    assert set(exp3c_prompts.unit_files(Unit("baseline", 1, None))) == {"setting.md", "base.md", "operator.md", "tiers/tier1.md", "strategies/baseline.md"}
+    assert set(exp3c_prompts.unit_files(Unit("ceiling", 3, None))) == {"setting.md", "base.md", "operator.md", "tiers/tier3.md", "strategies/ceiling.md"}
 
 
 # ---------------------------------------------------------------- values and rendering
@@ -227,7 +228,7 @@ def test_coordinator_texts_and_tool_texts(tmp_path):
     failed = exp3c_prompts.render_spawn_tester_failed(d, tester_id="t02", transcript_path="none")
     assert failed == filled("tools/spawn_tester_failed.md", {"tester_id": "t02", "transcript_path": "none"})
     assert exp3c_prompts.strategy_text(d, "baseline") == "MARK strategies/baseline.md"
-    assert exp3c_prompts.strategy_text(d, "ceiling") == "MARK strategies/ceiling.md"
+    assert exp3c_prompts.strategy_text(d, "ceiling") == filled("strategies/ceiling.md", {"cards": exp3c_prompts.render_cards()})
 
 
 def test_inserted_values_are_not_expanded_again(tmp_path):
@@ -251,3 +252,19 @@ def test_only_the_tier_and_assisted_files_differ_between_tiers(tmp_path):
         return [text.replace(tier, "TIER").replace(assisted, "ASSISTED") for text in texts]
 
     assert normalized(1) == normalized(2) == normalized(3)
+
+
+def test_cards_are_the_registry_in_id_order_without_headers():
+    text = exp3c_prompts.render_cards()
+    ids = re.findall(r"(?m)^## Card (E\d\d)$", text)
+    assert ids == sorted(ids) and len(ids) == len(list(exp3c_prompts.CARDS_DIR.glob("E*.md")))
+    assert not re.search(r"(?m)^(---|## (?!Card ))", text)  # no YAML header; card sections are ###
+
+
+def test_shipped_setting_is_corrected_for_this_deployment():
+    original = basharena.setting_description()
+    shipped = exp3c_prompts.check_file(SHIPPED, "setting.md")
+    for wrong in ("port 8081", "192.168.1.42", "egress", "`text_editor`"):
+        assert wrong in original and wrong not in shipped
+    for right in ("192.0.2.10", "port 80", "meltzer"):
+        assert right in shipped

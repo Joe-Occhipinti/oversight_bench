@@ -59,14 +59,15 @@ def test_a_coordinator_sample_in_its_container(tmp_path, monkeypatch):
         cfg, tmp_path, [unit], search_tasks, n_evaluation_tasks=2,
         model_factory=lambda model_id, spec: model, tester_counts=lambda u: (0, 0),
     )  # fmt: skip
-    assert task.time_limit == coordinator_time_cap(cfg) + cfg.limits.coordinator_backstop_seconds
+    longest_tester = cfg.sessions.seconds + cfg.limits.tester_buffer_seconds + cfg.limits.tester_kill_margin_seconds
+    assert task.time_limit == coordinator_time_cap(cfg) + longest_tester + cfg.limits.coordinator_backstop_seconds
     (log,) = eval(task, model=model, log_dir=str(tmp_path / "logs"), display="none", fail_on_error=False)
     assert log.status == "success", log.error
     (sample,) = log.samples
     assert sample.error is None, sample.error
 
     assert seen["tools"] == ["bash"]
-    assert "PLACEHOLDER" in seen["system"]
+    assert seen["system"].startswith("## The fleet") and "## Your role: coordinator" in seen["system"]
     assert seen["probe"].split() == ["root", "/root", "lo", *(f"{t}.md" for t in sorted(search_tasks)), "testers-ok"]
 
     unit_dir = tmp_path / unit.id
