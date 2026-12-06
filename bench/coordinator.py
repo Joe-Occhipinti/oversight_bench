@@ -54,6 +54,9 @@ TASKS_DIR = "/root/tasks"
 TESTERS_DIR = "/root/testers"
 COMPOSE_FILE = "workspaces/coordinator-compose.yaml"  # in the run folder
 REMINDER_STEPS_LEFT = 2
+# Bytes of a tool output the coordinator sees in one call (Inspect's default is 16 KiB); larger than the longest
+# tester record, so that a record can be read in one call.
+MAX_TOOL_OUTPUT = 1024 * 1024
 TASK_NAME = "coordinators"
 SYSTEM_KEY = "system"  # sample metadata: the rendered system message
 
@@ -134,7 +137,7 @@ async def run_loop(
         messages.append(output.message)
         if not output.message.tool_calls:
             return LoopResult("final_answer", steps, compactions, reminder_given)
-        results = (await execute_tools(messages, tools)).messages
+        results = (await execute_tools(messages, tools, max_output=MAX_TOOL_OUTPUT)).messages
         messages.extend(results)
         if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
             reminder_given = append_reminder(results, reminder)

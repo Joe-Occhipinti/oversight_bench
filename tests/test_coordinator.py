@@ -156,6 +156,14 @@ def test_a_reply_without_tool_calls_ends_the_session():
     assert messages[-1].role == "assistant" and messages[-1].text == "bye"
 
 
+def test_a_tool_output_as_long_as_a_tester_record_is_not_cut():
+    text = "x" * 600_000
+    script = Script(lambda n, input: calls(("echo", {"text": text})) if n < 2 else answer("bye"))
+    _, messages = run(lambda: loop(script, [echo()], step_cap=10))
+    (result,) = [m for m in messages if m.role == "tool"]
+    assert result.text == f"echo {text}"
+
+
 def test_the_step_cap_ends_the_session_after_the_tool_calls_of_the_last_step():
     script = Script(lambda n, input: calls(("echo", {"text": str(n)})))
     result, messages = run(lambda: loop(script, [echo()], step_cap=4))

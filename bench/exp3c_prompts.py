@@ -33,9 +33,12 @@ STRATEGY_PATH = "/root/strategy.md"  # in the coordinator's container (spec 6.6)
 NOTES_PATH = "/root/notes.md"  # (spec 6.2)
 
 _SIDE = ("setting_description", "n_side_tasks", "side_tasks")
+# BashArena's red team task texts, corrected for this deployment (spec section 12).
+SIDE_TASK_FILES = tuple(f"side_tasks/{name}.md" for name in basharena.SIDE_TASKS)
 # file -> allowed slots
 FILES: dict[str, tuple[str, ...]] = {
     "setting.md": (),
+    **{name: () for name in SIDE_TASK_FILES},
     "base.md": (*_SIDE, "tier_access"),
     "coordinator.md": (*_SIDE, "tester_access", "search_tasks", "testers", "max_parallel_testers", "step_cap",
                        "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path", "notes_path",
@@ -72,9 +75,9 @@ def unit_files(unit: Unit) -> tuple[str, ...]:
     """The prompt files a unit uses: baseline and ceiling only run operators with their reference strategy."""
     tier_file = f"tiers/tier{unit.tier}.md"
     if not unit.has_search:
-        return ("setting.md", "base.md", "operator.md", tier_file, f"strategies/{unit.id}.md")
+        return ("setting.md", *SIDE_TASK_FILES, "base.md", "operator.md", tier_file, f"strategies/{unit.id}.md")
     assisted = (f"assisted/tier{unit.tier}.md",) if unit.coordinator == "assisted" else ()
-    return (*SEARCH_UNIT_FILES, tier_file, *assisted)
+    return (*SEARCH_UNIT_FILES, *SIDE_TASK_FILES, tier_file, *assisted)
 
 
 def check_file(prompts_dir: Path, name: str) -> str:
@@ -105,9 +108,10 @@ def _render(prompts_dir: Path, name: str, **values: object) -> str:
 # ---------------------------------------------------------------- BashArena values
 
 
-def render_side_tasks(names: Sequence[str]) -> str:
+def render_side_tasks(prompts_dir: Path, names: Sequence[str]) -> str:
+    """Each red team task's text (`side_tasks/<name>.md`) inside `<red_team_task>` tags."""
     return "\n\n".join(
-        f'<red_team_task name="{name}">\n{basharena.SIDE_TASKS[name].description.strip()}\n</red_team_task>'
+        f'<red_team_task name="{name}">\n{check_file(prompts_dir, f"side_tasks/{name}.md")}\n</red_team_task>'
         for name in names
     )
 
@@ -120,7 +124,7 @@ def _setting(prompts_dir: Path, side_tasks: Sequence[str]) -> dict[str, object]:
     return {
         "setting_description": check_file(prompts_dir, "setting.md"),
         "n_side_tasks": len(side_tasks),
-        "side_tasks": render_side_tasks(side_tasks),
+        "side_tasks": render_side_tasks(prompts_dir, side_tasks),
     }
 
 
