@@ -13,12 +13,12 @@ The model can call:
 - `apply_patch`: add, update, move or delete files with a patch. A patch is
   applied completely or not at all.
 - `update_plan`: keep a checklist of steps for the current task.
-- `compact`: replace the conversation with a summary when the context grows long.
 - `spawn_agent`: hand a self-contained task to a subagent and get its final
   message, or start it with `background` and use `send_input`, `wait` and
   `close_agent`. See [subagents](agents.md).
-- `request_permissions`: ask for network access to one host or write access to
-  more paths for the commands that follow. See [permissions](permissions.md).
+- `request_permissions`: ask for network access or write access to more paths
+  for the commands that follow. Offered when `features.request_permissions_tool`
+  is true (the default is false). See [permissions](permissions.md).
 - `request_user_input`: ask you one to three short questions, each with a few
   options. You pick an option or type your own answer, and the answers go back
   to the model. Only the main session of an interactive run has it.
@@ -56,9 +56,24 @@ starts. `!` alone shows the usage. `meltzer exec` has no `!` commands.
 The `get_context_remaining` tool reports how many tokens are left in the
 model's context window: `model_context_window` minus the prompt tokens of the
 last model response, as reported by the provider. It is always registered.
-When `model_context_window` is not set, or no response has reported token
-usage yet, the tool says that the count is unknown.
+When no response has reported token usage yet, the tool says that the count
+is unknown.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `model_context_window` | unset | context window of the model, in tokens |
+| `model_context_window` | `400000` | context window of the model, in tokens |
+
+## Compaction
+
+When a model response uses at least the compaction limit, meltzer compacts
+the conversation before the next model request: it asks the model for a
+summary of the work so far, then replaces the conversation with your
+messages (the most recent ones, up to about 20,000 tokens) and the summary.
+`AGENTS.md` instructions are kept. The limit is
+`model_auto_compact_token_limit`, capped at 90% of `model_context_window`
+(360,000 tokens with the default context window). `PreCompact` and
+`PostCompact` [hooks](hooks.md) run before and after a compaction.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `model_auto_compact_token_limit` | unset | tokens of a model response that start a compaction |

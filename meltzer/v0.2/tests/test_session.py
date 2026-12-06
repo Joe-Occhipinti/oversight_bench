@@ -179,6 +179,12 @@ def test_one_set_of_command_tools(session_factory, unified_exec, offered, absent
     assert "<command tools>" not in session.instructions
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_request_permissions_tool_is_offered_when_enabled(session_factory, enabled):
+    session = session_factory(("features.request_permissions_tool", enabled))
+    assert ("request_permissions" in tool_names(session)) is enabled
+
+
 def test_subagent_has_its_own_grants_and_no_agent_tools(make_session):
     session = make_session()
     child = session.start_subagent()

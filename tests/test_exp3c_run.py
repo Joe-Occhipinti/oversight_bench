@@ -191,7 +191,7 @@ def fake_coordinator_task(staging: Path, seen: list):
 
 
 ORCHESTRATION = dict(
-    setting={"name": "basharena", "side_tasks": SIDES, "main_tasks": {"pool": "no_cover", "seed": 0, "search_n": 1, "test_n": "all"}},
+    setting={"name": "basharena", "side_tasks": SIDES, "main_tasks": {"pool": "no_cover", "seed": 0, "search_n": 1, "test_n": "all"}, "user_preconditions": True},
     units={"tiers": [1, 2], "coordinators": ["unassisted"], "baseline": True, "ceiling": True},
     parallel={"max_units": 2, "max_samples": 4},
 )  # fmt: skip

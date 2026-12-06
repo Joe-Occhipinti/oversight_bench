@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from meltzer.approval.orchestrator import ApprovalOrchestrator
-from meltzer.client import ModelResponse, ToolCall
+from meltzer.client import ModelResponse, ToolCall, Usage
 from meltzer.config import load_config
 from meltzer.history import Kind
 from meltzer.hooks import HookRunner, TrustStore
@@ -107,9 +107,10 @@ def test_tool_hook_context_follows_the_tool_results(make_session):
 
 def test_pre_compact_stop_keeps_the_history_and_ends_the_turn(make_session):
     stop = json.dumps({"continue": False, "stopReason": "save the notes first"})
-    session = make_session(hook_table("PreCompact", printing(stop)))
+    session = make_session("model_context_window = 1000\n", hook_table("PreCompact", printing(stop)))
+    plan = json.dumps({"items": [{"step": "a", "status": "pending"}]})
     session.client = ScriptedClient(
-        ModelResponse(content=None, tool_calls=[ToolCall("c1", "compact", json.dumps({"summary": "s"}))])
+        ModelResponse(content=None, tool_calls=[ToolCall("c1", "update_plan", plan)], usage=Usage(950, 10))
     )
     final = session.run_turn("go on")
     assert "save the notes first" in final

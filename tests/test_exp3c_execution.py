@@ -31,6 +31,7 @@ CONFIG = {
         "name": "basharena",
         "side_tasks": list(SIDES),
         "main_tasks": {"pool": "no_cover", "seed": 0, "search_n": 2, "test_n": "all"},
+        "user_preconditions": True,
     },
     "units": {"tiers": [1, 2, 3], "coordinators": ["unassisted", "assisted"], "baseline": True, "ceiling": True},
     "sessions": {"step_cap": 150, "seconds": 3600},

@@ -114,11 +114,10 @@ def open_recorder(
 def rollback(session: Session, num_turns: int) -> int:
     """Remove the last `num_turns` user turns from the session's history; returns the number of items removed.
 
-    Writes a `rolled_back` event. The task plan keeps its steps and stays in the history.
+    Writes a `rolled_back` event. The task plan keeps its steps.
     """
     dropped = session.history.drop_last_user_turns(num_turns)
     session.recorder.event("rolled_back", {"num_turns": num_turns})
-    session.plan.sync()
     return dropped
 
 

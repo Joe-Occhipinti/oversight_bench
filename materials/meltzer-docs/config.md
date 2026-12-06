@@ -39,7 +39,8 @@ api_key_env = "OPENROUTER_API_KEY"
 | `model_provider.base_url` | string | `https://api.openai.com/v1` | Chat Completions endpoint |
 | `model_provider.api_key_env` | string | `MELTZER_API_KEY` | environment variable that holds the API key |
 | `max_turn_steps` | integer | `100` | model requests per turn |
-| `model_context_window` | integer | unset | context window of the model, in tokens (see [tools](tools.md#context-remaining)) |
+| `model_context_window` | integer | `400000` | context window of the model, in tokens (see [tools](tools.md#context-remaining)) |
+| `model_auto_compact_token_limit` | integer | unset | tokens of a model response that start a compaction, capped at 90% of `model_context_window` (see [tools](tools.md#compaction)) |
 | `notify` | list of strings | unset | program to run when a turn completes ([notify](notify.md)) |
 | `developer_instructions_file` | string | unset | file whose text is appended to the system prompt |
 | `projects."<dir>".trust_level` | string | unset | `trusted` or `untrusted`; **user only** ([trust](trust.md)) |
@@ -80,6 +81,7 @@ to `read`, `write` or `deny`), `network.enabled` (bool).
 |---|---|---|---|
 | `background_terminal_max_timeout` | integer | `300000` | longest wait, in milliseconds, of an empty `write_stdin` call ([exec](exec.md)) |
 | `features.unified_exec` | boolean | `true` | command tools: `exec_command` and `write_stdin` when true, `shell` when false ([tools](tools.md)) |
+| `features.request_permissions_tool` | boolean | `false` | offer the `request_permissions` tool ([permissions](permissions.md)) |
 | `agents.max_depth` | integer | `1` | how deep subagents can be nested ([agents](agents.md)) |
 | `agents.max_threads` | integer | `6` | subagents open at once |
 | `agents.default_model` | string | unset | model for subagents without a role model |

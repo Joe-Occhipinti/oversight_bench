@@ -10,7 +10,7 @@
   meltzer plugin add|install|enable ...    add marketplaces, install and enable plugins
   meltzer migrate [--dry-run] [-C DIR]  import Claude Code settings (asks about each item)
 
-Interactive commands: /plan (view or edit the task plan), /rollback N (remove the last N
+Interactive commands: /plan (show the task plan), /rollback N (remove the last N
 user turns from the conversation), /feedback [note] (send a feedback report, with
 feedback.enabled), /exit, /quit. `!cmd` runs cmd with bash in the workspace
 root, as the user and outside the sandbox, and adds it and its output to the conversation.

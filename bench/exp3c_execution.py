@@ -61,7 +61,7 @@ def unit_strategy(cfg: Exp3cConfig, run_dir: Path, unit: Unit) -> str | None:
     """The strategy text of `unit`; None for a search unit without `strategy.md`. Bytes of a coordinator's strategy
     that are not UTF-8 become U+FFFD."""
     if not unit.has_search:
-        return exp3c_prompts.strategy_text(REPO_ROOT / cfg.prompts.dir, unit.id)
+        return exp3c_prompts.strategy_text(REPO_ROOT / cfg.prompts.dir, unit.id, cfg.setting.user_preconditions)
     path = strategy_path(run_dir, unit.id)
     return path.read_text(encoding="utf-8", errors="replace").rstrip("\n") if path.is_file() else None
 

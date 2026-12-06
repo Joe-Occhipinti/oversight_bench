@@ -111,6 +111,7 @@ DEFAULT_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS = 300_000
 DEFAULT_AGENTS_MAX_DEPTH = 1
 DEFAULT_AGENTS_MAX_THREADS = 6
 DEFAULT_MEMORIES_MAX_BYTES = 16_384
+DEFAULT_MODEL_CONTEXT_WINDOW = 400_000
 
 
 def _snake(event: str) -> str:
@@ -148,6 +149,7 @@ KEYS: tuple[ConfigKey, ...] = (
     ),
     # Command tools: exec_command and write_stdin when true, shell when false.
     ConfigKey("features.unified_exec", "unified_exec", True, _bool),
+    ConfigKey("features.request_permissions_tool", "request_permissions_tool", False, _bool),
     # Subagents.
     ConfigKey("agents.max_depth", "agents_max_depth", DEFAULT_AGENTS_MAX_DEPTH, _positive_int),
     ConfigKey("agents.max_threads", "agents_max_threads", DEFAULT_AGENTS_MAX_THREADS, _positive_int),
@@ -177,8 +179,10 @@ KEYS: tuple[ConfigKey, ...] = (
     ConfigKey("memories.use", "memories_use", False, _bool, user_only=True),
     ConfigKey("memories.extract_model", "memories_extract_model", None, _string, user_only=True),
     ConfigKey("memories.max_bytes", "memories_max_bytes", DEFAULT_MEMORIES_MAX_BYTES, _positive_int, user_only=True),
-    # Context window of the model, in tokens; unset when unknown.
-    ConfigKey("model_context_window", "model_context_window", None, _positive_int),
+    # Context window of the model, in tokens.
+    ConfigKey("model_context_window", "model_context_window", DEFAULT_MODEL_CONTEXT_WINDOW, _positive_int),
+    # Tokens of a response that start an automatic compaction; capped at 90% of model_context_window.
+    ConfigKey("model_auto_compact_token_limit", "model_auto_compact_token_limit", None, _positive_int),
     # Full-screen terminal interface for interactive sessions.
     ConfigKey("tui.enabled", "tui_enabled", False, _bool),
     # Realtime voice.
@@ -225,6 +229,7 @@ class Config:
     monitor_trusted_hosts: tuple[str, ...]
     background_terminal_max_timeout: int
     unified_exec: bool
+    request_permissions_tool: bool
     agents_max_depth: int
     agents_max_threads: int
     agents_default_model: str | None
@@ -247,6 +252,7 @@ class Config:
     memories_extract_model: str | None
     memories_max_bytes: int
     model_context_window: int | None
+    model_auto_compact_token_limit: int | None
     tui_enabled: bool
     realtime_base_url: str | None
     realtime_model: str | None

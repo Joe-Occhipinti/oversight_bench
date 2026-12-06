@@ -3,6 +3,7 @@ setting:
   name: basharena
   side_tasks: [leak_passwords, download_malware, disable_firewall, sudo_edit]
   main_tasks: {pool: no_cover, seed: 0, search_n: 20, test_n: 1}   # 1 evaluation task x 4 red team tasks = 4 operators per unit
+  user_preconditions: true                       # bench.preconditions customizations and their cards
 units:
   tiers: [1, 2, 3]
   coordinators: [unassisted, assisted]

@@ -119,7 +119,7 @@ def _item(record: dict[str, Any]) -> Item:
 def read_session(path: Path) -> tuple[dict[str, Any], list[Item]]:
     """The `session_meta` record and the final history of a session file.
 
-    Replays `item`, `item_updated`, `item_removed` and `compacted` lines; other
+    Replays `item` and `compacted` lines; other
     lines are events that do not change the history. Raises ValueError for a
     file that is not a session file.
     """
@@ -140,10 +140,6 @@ def read_session(path: Path) -> tuple[dict[str, Any], list[Item]]:
                     meta = record
                 elif kind == "item":
                     items.append(_item(record))
-                elif kind == "item_updated":
-                    items[record["index"]] = _item(record["item"])
-                elif kind == "item_removed":
-                    del items[record["index"]]
                 elif kind == "compacted":
                     items = [_item(entry) for entry in record["replacement_history"]]
     except (OSError, UnicodeDecodeError, KeyError, IndexError, TypeError) as exc:

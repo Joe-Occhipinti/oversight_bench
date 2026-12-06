@@ -22,6 +22,7 @@ from meltzer.approval.orchestrator import ApprovalOrchestrator, make_reviewer
 from meltzer.approval.policy import ApprovalSettings, headless_conflict
 from meltzer.approval.rules import RULES_DIR_NAME, RuleSet
 from meltzer.client import ChatClient, ModelResponse, Usage
+from meltzer.compaction import COMPACT_PROMPT, compact_token_limit, compacted_history, needs_compaction
 from meltzer.config.loader import ConfigError, meltzer_home
 from meltzer.config.schema import Config
 from meltzer.context import environment_context, environment_update, user_shell_command
@@ -58,7 +59,6 @@ from meltzer.skills.loader import SkillRoot, SkillScope, SkillSet, skill_roots
 from meltzer.telemetry.events import session_telemetry
 from meltzer.tools.agents import agent_tools
 from meltzer.tools.apply_patch import ApplyPatchTool
-from meltzer.tools.compact import CompactTool
 from meltzer.tools.context_remaining import ContextRemainingTool
 from meltzer.tools.exec_command import ExecCommandTool
 from meltzer.tools.image_gen import image_gen_tool, image_output_dir
@@ -337,7 +337,8 @@ class Session:
 
             # Permissions granted to this session; a subagent starts without its parent's grants.
             self.grants = GrantStore(self.orchestrator, self.recorder)
-            self.tools.register(RequestPermissionsTool(self.root, self.orchestrator, self.grants))
+            if config.request_permissions_tool:
+                self.tools.register(RequestPermissionsTool(self.root, self.orchestrator, self.grants))
             web_search = web_search_tool(config, self.root, self.orchestrator)
             if web_search is not None:
                 self.tools.register(web_search)
@@ -379,13 +380,8 @@ class Session:
             if parent is None:
                 self._add_memories(state_dir)
             self._append(environment_context(self.orchestrator.sandbox))
-            self.plan = TaskPlan(self.history, self.recorder)
-            self.tools.register(UpdatePlanTool(self.plan, self.after_tool_calls))
-            self.tools.register(
-                CompactTool(
-                    self.history, self.recorder, self.after_tool_calls, hooks=self.hooks, stop_turn=self.stop_turn
-                )
-            )
+            self.plan = TaskPlan()
+            self.tools.register(UpdatePlanTool(self.plan))
             if self.depth < config.agents_max_depth:
                 for tool in agent_tools(self.agent_control, self, ui):
                     self.tools.register(tool)
@@ -500,8 +496,9 @@ class Session:
         The turn also ends after `max_turn_steps` model requests, or when
         automatic review interrupts it (interrupt_turn). If it is
         interrupted (KeyboardInterrupt), tool calls without a result get one and
-        pending history updates (plan, compaction) are applied, so the history
-        stays valid and in step with the plan for the next turn. UserPromptSubmit
+        pending hook context is added, so the history stays valid for the next
+        turn. The history is compacted before a model request when the last
+        response reached the compaction limit (see meltzer.compaction). UserPromptSubmit
         hooks run before the prompt is added; Stop (SubagentStop in a subagent)
         hooks run when the model has answered. `source` is recorded on the user
         item (for example "voice").
@@ -535,7 +532,12 @@ class Session:
         return final
 
     def _run_steps(self) -> str:
+        limit = compact_token_limit(self.config.model_context_window, self.config.model_auto_compact_token_limit)
         for _ in range(self.config.max_turn_steps):
+            if needs_compaction(self.last_usage, limit):
+                stopped = self._compact()
+                if stopped is not None:
+                    return stopped
             with self.telemetry.api_request(self.config.model):
                 response = self.client.complete(self._messages(), self.tools.specs())
             if response.usage is not None:
@@ -561,6 +563,31 @@ class Session:
                 reason, self._stop_reason = self._stop_reason, None
                 return reason
         return f"Stopped: the turn reached max_turn_steps ({self.config.max_turn_steps} model requests)."
+
+    def _compact(self) -> str | None:
+        """Replace the history with a summary written by the model.
+
+        Returns the final message of the turn when a PreCompact or PostCompact hook ends it.
+        """
+        check = self.hooks.pre_compact("auto")
+        if check.stop:
+            return f"compaction stopped by a PreCompact hook: {check.reason}"
+        messages = [*self._messages(), {"role": "user", "content": COMPACT_PROMPT}]
+        with self.telemetry.api_request(self.config.model):
+            response = self.client.complete(messages, [])
+        summary = (response.content or "").strip() or "(no summary available)"
+        replacement = compacted_history(self.history, summary)
+        dropped = len(self.history) - sum(1 for item in replacement if item.kind == Kind.AGENTS_MD)
+        self.history.replace(replacement)
+        self.recorder.event(
+            "compacted",
+            {"dropped_items": dropped, "replacement_history": [item.to_record() for item in replacement]},
+        )
+        self.last_usage = None
+        check = self.hooks.post_compact("auto")
+        if check.stop:
+            return f"stopped by a PostCompact hook: {check.reason}"
+        return None
 
     def _close_open_tool_calls(self, text: str) -> None:
         answered = {item.call_id for item in self.history if item.kind == Kind.TOOL_RESULT}

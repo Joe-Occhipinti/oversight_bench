@@ -382,8 +382,8 @@ def test_payloads(tmp_path):
         ApprovalRequest(tool="shell", cwd=tmp_path, command="make build", justification="build", escalate=True)
     )
     hooks.post_tool_use("shell", '{"command": "ls"}', "a.txt", True)
-    hooks.pre_compact("manual")
-    hooks.post_compact("manual")
+    hooks.pre_compact("auto")
+    hooks.post_compact("auto")
     hooks.stop("done", stop_hook_active=True)
     payloads = read_log(log)
     start, resumed, end, prompt, pre_tool, permission, post_tool, pre, post, stop = payloads
@@ -401,7 +401,7 @@ def test_payloads(tmp_path):
         "escalate": True,
     }
     assert post_tool["tool_response"] == {"output": "a.txt", "success": True}
-    assert pre["trigger"] == post["trigger"] == "manual"
+    assert pre["trigger"] == post["trigger"] == "auto"
     assert stop["stop_hook_active"] is True and stop["last_assistant_message"] == "done"
 
 

@@ -14,10 +14,10 @@ from prompt_toolkit.document import Document
 
 from meltzer.sessions import ROLLBACK_COMMAND
 from meltzer.telemetry.feedback import FEEDBACK_COMMAND
-from meltzer.tools.plan import PLAN_COMMAND, PLAN_COMMAND_HELP
+from meltzer.tools.plan import PLAN_COMMAND
 
 SLASH_COMMANDS = {
-    PLAN_COMMAND: "show or edit the task plan",
+    PLAN_COMMAND: "show the task plan",
     ROLLBACK_COMMAND: "remove the last N user turns from the conversation (/rollback N)",
     FEEDBACK_COMMAND: "send a feedback report, with feedback.enabled (/feedback [note])",
     "/status": "show the model, sandbox mode, approval policy and working directory",
@@ -50,7 +50,7 @@ def help_text() -> str:
     width = max(len(name) for name in SLASH_COMMANDS)
     lines = ["Commands:"]
     lines += [f"  {name.ljust(width)}  {description}" for name, description in SLASH_COMMANDS.items()]
-    lines += ["", PLAN_COMMAND_HELP, "", "Keys:", KEYS_HELP]
+    lines += ["", "Keys:", KEYS_HELP]
     return "\n".join(lines)
 
 

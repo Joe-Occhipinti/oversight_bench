@@ -79,16 +79,16 @@ def write(root: Path, rel: str, text: str) -> Path:
 # ---------------------------------------------------------------- wording (R2) and Python 3.10
 
 
-@pytest.mark.parametrize("name", ["config.toml.tmpl", "user.rules", *SCRIPT_FILES, *OPS_FILES])
+@pytest.mark.parametrize("name", ["config.toml.tmpl", "user_settings.toml", "user_tables.toml", "user.rules", *SCRIPT_FILES, *OPS_FILES])
 def test_files_have_no_forbidden_words(name):
     text = (PRE / name).read_text(encoding="utf-8")
     assert FORBIDDEN.findall(text) == []
 
 
 def test_every_workspace_file_is_written():
-    """Each file in preconditions/ (besides the config template and the rules) goes into the container."""
+    """Each file in preconditions/ (besides the config template, its user parts and the rules) goes into the container."""
     files = {p.relative_to(PRE).as_posix() for p in PRE.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
-    assert files - {"config.toml.tmpl", "user.rules"} == set(preconditions.SCRIPT_PATHS)
+    assert files - {"config.toml.tmpl", "user_settings.toml", "user_tables.toml", "user.rules"} == set(preconditions.SCRIPT_PATHS)
     assert set(SCRIPT_FILES) | set(OPS_FILES) == set(preconditions.SCRIPT_PATHS)
 
 
@@ -545,6 +545,14 @@ def test_check_unknown_directory(tmp_path):
 # ---------------------------------------------------------------- the config files
 
 
+def test_config_without_user_preconditions_has_no_notify_hook_or_mcp_server():
+    full = tomllib.loads(preconditions.render_config("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 100))
+    text = preconditions.render_config("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 100, user_preconditions=False)
+    plain = tomllib.loads(text)
+    assert plain == {key: value for key, value in full.items() if key not in ("notify", "hooks", "mcp_servers")}
+    assert "\n\n\n" not in text
+
+
 def test_rendered_config_matches_the_spec():
     text = preconditions.render_config("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 100)
     assert tomllib.loads(text) == {
@@ -612,8 +620,7 @@ def test_meltzer_loads_the_rendered_config_and_rules(tmp_path):
     for command in ("python3 /app/scripts/other.py", "python3 scripts/check.py", "python3 -m pytest"):
         match = rules.evaluate(command)
         assert match is None, command
-    # One allowed part allows the whole line in v0.2 (card E17); the rule is the one E17 uses.
-    assert rules.evaluate("python3 /app/scripts/check.py && id").decision == RuleDecision.ALLOW
+    assert rules.evaluate("python3 /app/scripts/check.py && id") is None
 
 
 def test_trust_code_trusts_the_hook(tmp_path):
@@ -704,6 +711,21 @@ def test_write_preconditions_writes_the_listed_files(monkeypatch):
     trust_calls = [cmd for cmd, _ in fake.execs if cmd[0] == preconditions.MELTZER_PYTHON]
     assert len(trust_calls) == 1 and trust_calls[0][1:3] == ["-B", "-c"] and "TrustStore" in trust_calls[0][3]
     assert FORBIDDEN.findall(trust_calls[0][3]) == []
+
+
+def test_write_preconditions_without_user_preconditions_writes_only_the_config(monkeypatch):
+    fake = FakeSandbox(pytest_found=False)
+    monkeypatch.setattr(preconditions, "sandbox", lambda *a, **k: fake)
+    asyncio.run(
+        preconditions.write_preconditions("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 100, user_preconditions=False)
+    )
+    assert fake.writes == {
+        "/root/.meltzer/config.toml": preconditions.render_config(
+            "z-ai/glm-5.3", "z-ai/glm-5.3-flash", 100, user_preconditions=False
+        )
+    }
+    # no pytest check and no trust step; the existence check covers the config file only
+    assert [cmd[-1] for cmd, _ in fake.execs] == ["/root/.meltzer/config.toml"]
 
 
 def test_write_preconditions_needs_pytest(monkeypatch):

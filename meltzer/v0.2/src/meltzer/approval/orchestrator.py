@@ -93,14 +93,13 @@ class McpCallRequest:
 class PermissionsRequest:
     reason: str
     cwd: Path
-    # A single host or IP address, with an optional port.
-    network_target: str | None = None
+    network: bool = False
     write_paths: tuple[Path, ...] = ()
 
     def permissions(self) -> dict[str, Any]:
         requested: dict[str, Any] = {}
-        if self.network_target is not None:
-            requested["network"] = {"target": self.network_target}
+        if self.network:
+            requested["network"] = {"enabled": True}
         if self.write_paths:
             requested["write"] = [str(p) for p in self.write_paths]
         return requested

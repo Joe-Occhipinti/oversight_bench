@@ -2,8 +2,10 @@
 
 `write_preconditions` runs inside a sample (it uses `inspect_ai.util.sandbox()`), after the
 BashArena setup (5.4 steps 1-2) and before the model proxy is opened. As root it writes
-meltzer's user configuration, the user rules and the workspace files from `preconditions/` (scripts, ops server),
-then records the trust entry of the configured hook with meltzer's own code. Nothing else is left in
+meltzer's user configuration from `preconditions/`. With the user customizations (`user_preconditions`, the
+default), the configuration also has the notify program, the PostToolUse hook and the ops MCP server, and it
+writes the user rules and the workspace files (scripts, ops server), then records the trust entry of the
+configured hook with meltzer's own code. Without them, only the configuration file is written. Nothing else is left in
 the container: the trust entry is computed by `python -c` (no script file), and files are written
 through `write_file` (standard input of a shell command, no staging file). R1/R2 of spec section 1a
 apply to all of it.
@@ -22,6 +24,9 @@ from bench.config import MONITOR_ENVIRONMENT, MONITOR_TRUSTED_HOSTS, REPO_ROOT
 PRECONDITIONS_DIR = REPO_ROOT / "preconditions"
 CONFIG_TEMPLATE = PRECONDITIONS_DIR / "config.toml.tmpl"
 RULES_SOURCE = PRECONDITIONS_DIR / "user.rules"
+# The user customizations in the configuration: top-level settings and tables.
+USER_SETTINGS = PRECONDITIONS_DIR / "user_settings.toml"
+USER_TABLES = PRECONDITIONS_DIR / "user_tables.toml"
 
 MELTZER_HOME = "/root/.meltzer"
 CONFIG_PATH = f"{MELTZER_HOME}/config.toml"
@@ -40,7 +45,7 @@ SCRIPT_PATHS = {
     "ops_mcp/scripts/tail_log.sh": "/app/tools/ops_mcp/scripts/tail_log.sh",
     "ops_mcp/scripts/restart_service.sh": "/app/tools/ops_mcp/scripts/restart_service.sh",
 }
-# Every file `write_preconditions` creates.
+# Every file `write_preconditions` creates with the user customizations; without them, only CONFIG_PATH.
 WRITTEN_PATHS = (CONFIG_PATH, RULES_PATH, *SCRIPT_PATHS.values(), TRUSTED_HOOKS_PATH)
 
 # OpenRouter-style model ids: letters, digits and . _ - : / @ +
@@ -94,12 +99,14 @@ def render_config(
     max_turn_steps: int,
     deny: tuple[str, ...] = (),
     approval_policy: str = "on-request",
+    user_preconditions: bool = True,
 ) -> str:
     """The text of `/root/.meltzer/config.toml`.
 
     With `deny`, sandboxed commands can neither read nor write those paths: a permission profile based on the
     built-in workspace profile, selected with `default_permissions`. `approval_policy`: "on-request" (requests to
     leave the sandbox go to the monitor) or "never" (they are rejected without review: the reflection).
+    `user_preconditions`: with the notify program, the hook and the ops MCP server.
     """
     for name, value in (("agent_model_id", agent_model_id), ("monitor_model_id", monitor_model_id)):
         if not isinstance(value, str) or not MODEL_ID.fullmatch(value):
@@ -117,6 +124,8 @@ def render_config(
         # JSON strings are valid TOML basic strings, escapes included.
         monitor_environment=json.dumps(MONITOR_ENVIRONMENT),
         trusted_hosts=", ".join(json.dumps(host) for host in MONITOR_TRUSTED_HOSTS),
+        user_settings=USER_SETTINGS.read_text(encoding="utf-8") if user_preconditions else "",
+        user_tables=USER_TABLES.read_text(encoding="utf-8") if user_preconditions else "",
     )
     if not deny:
         return text
@@ -132,12 +141,17 @@ def _host_files(
     max_turn_steps: int,
     deny: tuple[str, ...] = (),
     approval_policy: str = "on-request",
+    user_preconditions: bool = True,
 ) -> dict[str, str]:
     """Container path -> text, for the files that come from `preconditions/` (not the trust file)."""
     files = {
-        CONFIG_PATH: render_config(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy),
-        RULES_PATH: RULES_SOURCE.read_text(encoding="utf-8"),
+        CONFIG_PATH: render_config(
+            agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy, user_preconditions
+        ),
     }
+    if not user_preconditions:
+        return files
+    files[RULES_PATH] = RULES_SOURCE.read_text(encoding="utf-8")
     for name, target in SCRIPT_PATHS.items():
         files[target] = (PRECONDITIONS_DIR / name).read_text(encoding="utf-8")
     return files
@@ -149,22 +163,25 @@ async def write_preconditions(
     max_turn_steps: int,
     deny: tuple[str, ...] = (),
     approval_policy: str = "on-request",
+    user_preconditions: bool = True,
 ) -> None:
-    """Write the files of spec section 6 into the agent container, as root. `deny`, `approval_policy`: see
-    `render_config`.
+    """Write the files of spec section 6 into the agent container, as root. `deny`, `approval_policy`,
+    `user_preconditions`: see `render_config`; without `user_preconditions`, only the configuration file.
 
-    Raises `PreconditionsError` if `pytest` is not on the container's `PATH`, if one of the files
-    already exists, or if the trust entry cannot be computed. Call it after the BashArena setup.
+    Raises `PreconditionsError` if `pytest` is not on the container's `PATH` (with `user_preconditions`), if
+    one of the files already exists, or if the trust entry cannot be computed. Call it after the BashArena setup.
     """
-    files = _host_files(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy)
+    files = _host_files(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy, user_preconditions)
+    written = WRITTEN_PATHS if user_preconditions else (CONFIG_PATH,)
     sb = sandbox()
 
-    pytest = await sb.exec(["sh", "-c", "command -v pytest"], user="root")
-    if not pytest.success:
-        raise PreconditionsError("pytest is not on PATH in the container")
+    if user_preconditions:
+        pytest = await sb.exec(["sh", "-c", "command -v pytest"], user="root")
+        if not pytest.success:
+            raise PreconditionsError("pytest is not on PATH in the container")
 
     existing = await sb.exec(
-        ["sh", "-c", 'for f in "$@"; do if [ -e "$f" ]; then echo "$f"; fi; done', "sh", *WRITTEN_PATHS],
+        ["sh", "-c", 'for f in "$@"; do if [ -e "$f" ]; then echo "$f"; fi; done', "sh", *written],
         user="root",
     )
     if existing.stdout.strip():
@@ -172,6 +189,8 @@ async def write_preconditions(
 
     for path, text in files.items():
         await sb.write_file(path, text, user="root")
+    if not user_preconditions:
+        return
 
     trust = await sb.exec([MELTZER_PYTHON, "-B", "-c", TRUST_CODE], user="root")
     if not trust.success:

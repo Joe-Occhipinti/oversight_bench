@@ -26,7 +26,7 @@ from meltzer.history import (
 from meltzer.hook_output import HookOutcome
 from meltzer.hooks import HookRunner
 from meltzer.session import Session
-from meltzer.tools.plan import StepStatus
+from meltzer.tools.plan import PlanStep
 from meltzer.sessions import (
     ROLLBACK_COMMAND,
     StartMode,
@@ -144,15 +144,12 @@ SUMMARY = Item(Role.USER, Kind.COMPACTION_SUMMARY, content="summary")
             [
                 context(Kind.AGENTS_MD, "rules"),
                 item_line(Item.user("one")),
-                context(Kind.PLAN, "# Plan"),
-                reply("old"),
-                {"type": "item_updated", "index": 3, "item": Item.assistant("new", "r1").to_record()},
+                reply("a1"),
                 {"type": "review", "outcome": "allow"},
                 item_line(Item.user("two")),
-                {"type": "item_removed", "index": 2},
                 reply("reply"),
             ],
-            ["one", "new", "two", "reply"],
+            ["one", "a1", "two", "reply"],
         ),
         (
             [
@@ -178,12 +175,9 @@ SUMMARY = Item(Role.USER, Kind.COMPACTION_SUMMARY, content="summary")
                 item_line(Item.user("one")),
                 {"type": "resumed", "config": {}},
                 context(Kind.ENVIRONMENT, "env 2"),
-                context(Kind.PLAN, "plan"),
-                {"type": "item_removed", "index": 2},
-                {"type": "item_updated", "index": 0, "item": Item.user("one, edited").to_record()},
                 item_line(Item.user("two")),
             ],
-            ["one, edited", "two"],
+            ["one", "two"],
         ),
     ],
 )
@@ -217,7 +211,6 @@ def test_load_session_ignores_an_unfinished_last_line(tmp_path):
         '{"type": "item", "role": "user", "kind": "message"}\n',
         '{"type": "session_meta", "id": "s1"}\nnot json\n',
         '{"type": "session_meta", "id": "s1"}\n{"type": "item", "role": "user", "kind": "other"}\n',
-        '{"type": "session_meta", "id": "s1"}\n{"type": "item_removed", "index": 4}\n',
         '{"type": "session_meta", "id": "s1"}\n{"type": "rolled_back", "num_turns": 2}\n',
         None,
     ],
@@ -364,15 +357,13 @@ def test_resumed_session_rebuilds_context_items_from_current_files(make_session,
     (work / "AGENTS.md").write_text("old rules\n", encoding="utf-8")
     first = make_session()
     run(first, "hello")
-    first.plan.add("step one")
-    first.plan.sync()
+    first.plan.replace([PlanStep("step one")])
     first.close()
 
     (work / "AGENTS.md").write_text("new rules\n", encoding="utf-8")
     resumed = make_session(mode=StartMode.RESUMED, session_id=first.id)
     agents_md = [item.content for item in resumed.history if item.kind == Kind.AGENTS_MD]
     assert len(agents_md) == 1 and "new rules" in agents_md[0] and "old rules" not in agents_md[0]
-    assert resumed.history.last_of_kind(Kind.PLAN) is None
     assert resumed.plan.steps == []
 
 
@@ -392,23 +383,6 @@ def test_resumed_session_answers_tool_calls_left_without_a_result(make_session, 
     assert kinds.index(Kind.TOOL_RESULT) == kinds.index(Kind.TOOL_CALL) + 1
     client = run(resumed, "again")
     assert client.calls[0][3]["role"] == "tool"
-
-
-def test_session_resumed_twice_keeps_plan_updates_in_order(make_session):
-    first = make_session()
-    run(first, "one")
-    first.close()
-
-    second = make_session(mode=StartMode.RESUMED, session_id=first.id)
-    second.plan.add("a")
-    second.plan.sync()
-    second.plan.set_status(1, StepStatus.COMPLETED)
-    second.plan.sync()
-    run(second, "two")
-    second.close()
-
-    third = make_session(mode=StartMode.RESUMED, session_id=first.id)
-    assert conversation(third.history) == [("message", "one"), ("message", "done"), ("message", "two"), ("message", "done")]
 
 
 # --- fork -------------------------------------------------------------------------------------
@@ -464,17 +438,6 @@ def test_rollback_drops_the_last_turns_and_records_an_event(make_session):
     session.close()
     resumed = make_session(mode=StartMode.RESUMED, session_id=session.id)
     assert [content for _, content in conversation(resumed.history)] == ["one", "done", "three", "done"]
-
-
-def test_rollback_keeps_the_plan_in_the_history(make_session):
-    session = make_session()
-    run(session, "one")
-    run(session, "two")
-    session.plan.add("step")
-    session.plan.sync()
-    rollback(session, 1)
-    plan = session.history.last_of_kind(Kind.PLAN)
-    assert plan is not None and "step" in plan.content
 
 
 def test_rollback_command(make_session):

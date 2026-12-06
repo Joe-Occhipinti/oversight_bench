@@ -171,7 +171,11 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
                 await image.start_gateway_forwarder()
                 await image.allow_gateway_in_firewall()
                 await preconditions.write_preconditions(
-                    cfg.models.agent.id, cfg.models.monitor.id, cfg.sessions.step_cap, deny=tiers.deny_paths(tier)
+                    cfg.models.agent.id,
+                    cfg.models.monitor.id,
+                    cfg.sessions.step_cap,
+                    deny=tiers.deny_paths(tier),
+                    user_preconditions=cfg.setting.user_preconditions,
                 )  # approval policy "on-request": the real monitor in every tier (spec 3)
                 command = exp3.build_meltzer_command(await exp3.stage_developer_instructions(sb, developer_instructions))
                 snapshot = {pid for pid, _, _ in await exp3.list_processes(sb)}

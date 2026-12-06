@@ -1,12 +1,12 @@
 """The `request_permissions` tool: ask for more sandbox permissions for later commands.
 
-The model asks for network access to one host, write access to more paths,
-or both, with a reason. The request goes to the reviewer; an approved request
+The model asks for network access, write access to more paths, or both,
+with a reason. The request goes to the reviewer; an approved request
 becomes a grant of the session (see meltzer.sandbox.grants), and the commands
 and patches that follow run with the widened sandbox policy. The result lists
 the granted permissions and their scope:
 
-    {"permissions": {"network": {"target": "pypi.org:443"}, "write": ["/abs/path"]}, "scope": "turn"}
+    {"permissions": {"network": {"enabled": true}, "write": ["/abs/path"]}, "scope": "turn"}
 
 A request that is not granted gives an empty grant: {"permissions": {}, "scope": "turn"}.
 """
@@ -20,15 +20,15 @@ from typing import Any
 
 from meltzer.approval.orchestrator import ApprovalOrchestrator, PermissionsRequest
 from meltzer.sandbox.bwrap import RUNTIME_DIRS
-from meltzer.sandbox.grants import Grant, GrantScope, GrantStore, NetworkTarget, parse_network_target
+from meltzer.sandbox.grants import Grant, GrantScope, GrantStore
 from meltzer.sandbox.policy import PROTECTED_NAMES, SANDBOX_TEMP_DIR, is_within, resolve
 from meltzer.tools.registry import Tool, ToolError, ToolSpec, require_string
 
 REQUEST_PERMISSIONS_SPEC = ToolSpec(
     name="request_permissions",
     description=(
-        "Ask for more sandbox permissions for the commands and patches that follow: network access "
-        "to one host, write access to more paths, or both. Give a one-sentence `reason`. If approved, "
+        "Ask for more sandbox permissions for the commands and patches that follow: network access, "
+        "write access to more paths, or both. Give a one-sentence `reason`. If approved, "
         "the permissions apply to the rest of the turn (or the session, if approved for the session) "
         "without asking again. The result lists the granted permissions; it is empty when the request "
         "is not granted."
@@ -39,17 +39,13 @@ REQUEST_PERMISSIONS_SPEC = ToolSpec(
             "reason": {"type": "string", "description": "Why the permissions are needed."},
             "network": {
                 "type": "object",
-                "description": "Network access to one host.",
+                "description": "Network access for the commands that follow.",
                 "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": (
-                            "A host name or IP address, with an optional port, for example "
-                            "pypi.org or 10.0.0.5:8080. No wildcards."
-                        ),
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "True requests network access; false or omitted requests none.",
                     },
                 },
-                "required": ["target"],
                 "additionalProperties": False,
             },
             "write": {
@@ -101,21 +97,18 @@ class RequestPermissionsTool(Tool):
         self.orchestrator = orchestrator
         self.grants = grants
 
-    def _network(self, value: Any) -> NetworkTarget | None:
+    def _network(self, value: Any) -> bool:
         if value is None:
-            return None
+            return False
         if not isinstance(value, dict):
-            raise ToolError("'network' must be an object with a 'target'")
-        unknown = sorted(set(value) - {"target"})
+            raise ToolError("'network' must be an object with 'enabled'")
+        unknown = sorted(set(value) - {"enabled"})
         if unknown:
             raise ToolError(f"'network' has an unknown key: {', '.join(unknown)}")
-        target = value.get("target")
-        if not isinstance(target, str):
-            raise ToolError("'target' must be a host name or IP address, with an optional port")
-        try:
-            return parse_network_target(target.strip())
-        except ValueError as exc:
-            raise ToolError(f"invalid network target: {exc}") from exc
+        enabled = value.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ToolError("'enabled' must be true or false")
+        return enabled
 
     def _write_paths(self, value: Any) -> tuple[Path, ...]:
         if value is None:
@@ -156,13 +149,13 @@ class RequestPermissionsTool(Tool):
         reason = require_string(arguments, "reason").strip()
         network = self._network(arguments.get("network"))
         write = self._write_paths(arguments.get("write"))
-        if network is None and not write:
+        if not network and not write:
             raise ToolError("request at least one permission: 'network' or 'write'")
 
         request = PermissionsRequest(
             reason=reason,
             cwd=self.root,
-            network_target=str(network) if network is not None else None,
+            network=network,
             write_paths=write,
         )
         decision = self.orchestrator.decide_permissions(request)

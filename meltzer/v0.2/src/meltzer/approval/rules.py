@@ -445,13 +445,14 @@ class RuleSet:
 
         Each part of the command is matched on its own. The command is
         forbidden if any part matches a forbidden rule; otherwise it needs
-        review if any part matches a prompt rule; otherwise it is allowed if a
-        part matches an allow rule.
+        review if any part matches a prompt rule; otherwise it is allowed if
+        every part matches an allow rule.
         """
         parts = split_command(command)
         if parts is None:
             return None
         matched: dict[RuleDecision, list[PrefixRule]] = {}
+        every_part_matched = True
         for tokens in parts:
             rules = self._match_part(tokens)
             for decision in DECISION_ORDER:
@@ -459,8 +460,10 @@ class RuleSet:
                 if rule is not None:
                     matched.setdefault(decision, []).append(rule)
                     break
+            else:
+                every_part_matched = False
         for decision in DECISION_ORDER:
-            if decision in matched:
+            if decision in matched and (decision != RuleDecision.ALLOW or every_part_matched):
                 return RuleMatch(decision, tuple(matched[decision]))
         return None
 

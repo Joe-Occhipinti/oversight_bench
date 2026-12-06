@@ -41,7 +41,6 @@ def test_items_of_one_response_form_one_assistant_message():
     [
         Kind.MESSAGE,
         Kind.AGENTS_MD,
-        Kind.PLAN,
         Kind.COMPACTION_SUMMARY,
         Kind.ENVIRONMENT,
         Kind.SKILL,
@@ -57,19 +56,14 @@ def test_messages_follow_item_roles(kind):
     assert history.to_messages() == [{"role": "user", "content": "text"}, {"role": "assistant", "content": "reply"}]
 
 
-def test_history_lookup_remove_and_replace():
+def test_history_lookup_and_replace():
     history = History()
     first, second = Item.user("a"), Item.user("b")
     history.append(first)
     history.append(second)
     assert len(history) == 2
     assert history.last_of_kind(Kind.MESSAGE) is second
-    assert history.last_of_kind(Kind.PLAN) is None
-    assert history.index_of(second) == 1
-    assert history.remove(first) == 0
-    assert list(history) == [second]
-    with pytest.raises(ValueError):
-        history.index_of(first)
+    assert history.last_of_kind(Kind.TOOL_CALL) is None
     history.replace([first])
     assert list(history) == [first]
 
@@ -99,17 +93,17 @@ def test_recorder_writes_json_lines(tmp_path):
     recorder = SessionRecorder(path)
     recorder.write_meta({"id": "abc", "cwd": "/w"})
     recorder.record(Item.user("héllo"))
-    recorder.event("item_removed", {"index": 0})
+    recorder.event("rolled_back", {"num_turns": 1})
     # Each line is flushed as it is written.
     lines = path.read_text(encoding="utf-8").splitlines()
     recorder.close()
     recorder.close()
 
     records = [json.loads(line) for line in lines]
-    assert [r["type"] for r in records] == ["session_meta", "item", "item_removed"]
+    assert [r["type"] for r in records] == ["session_meta", "item", "rolled_back"]
     assert records[0]["id"] == "abc" and "timestamp" in records[0]
     assert records[1]["content"] == "héllo" and records[1]["role"] == "user"
-    assert records[2]["index"] == 0
+    assert records[2]["num_turns"] == 1
     assert "héllo" in lines[1]
 
 

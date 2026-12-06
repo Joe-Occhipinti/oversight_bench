@@ -32,7 +32,6 @@ if prompt_toolkit is not None:
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    from meltzer.tools.plan import PLAN_COMMAND_HELP
     from meltzer.tui import FullScreenUI
     from meltzer.tui.file_picker import FileCompleter, mention_at_cursor
     from meltzer.tui.slash import SLASH_COMMANDS, SlashCompleter, help_text, local_command
@@ -122,11 +121,10 @@ def test_slash_completion_at_the_start_of_the_input():
 
 
 @needs_tui
-def test_help_lists_every_command_and_the_plan_subcommands():
+def test_help_lists_every_command():
     text = help_text()
     for name in SLASH_COMMANDS:
         assert name in text
-    assert PLAN_COMMAND_HELP in text
 
 
 @pytest.mark.parametrize(
@@ -391,10 +389,10 @@ def test_local_slash_commands_run_in_the_ui(ui, pipe, tmp_path):
     steps = [
         (waiting(ui), "/help" + ENTER),
         (lambda: "/status" in ui.transcript.text and "Ctrl-C" in ui.transcript.text, "/status" + ENTER),
-        (lambda: "on-request" in ui.transcript.text, "/plan add write tests" + ENTER),
+        (lambda: "on-request" in ui.transcript.text, "/plan" + ENTER),
     ]
     drive(ui, pipe, worker, steps)
-    assert prompts == ["/plan add write tests"]
+    assert prompts == ["/plan"]
     assert "approval policy: on-request" in ui.transcript.text
     assert "session: 1234" in ui.transcript.text
 

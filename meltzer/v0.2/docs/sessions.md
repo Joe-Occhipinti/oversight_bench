@@ -48,7 +48,7 @@ Everything else comes from the current invocation, as for a new session:
   not used.
 - Context: the session adds `AGENTS.md` and the environment description again
   from the current files and settings. The `AGENTS.md`, environment, skill,
-  hook context, memory and plan items of the recorded session are not loaded.
+  hook context and memory items of the recorded session are not loaded.
   The task plan starts empty.
 - Workspace: the directory of the current invocation (`-C` or the current
   directory). If the session was recorded in another directory, meltzer prints
@@ -92,7 +92,6 @@ rolled back 1 turn (6 items); files changed in those turns are not restored
 |---|---|
 | `session_meta` | the session starts (first line) |
 | `item` | an item is added to the conversation |
-| `item_updated`, `item_removed` | the plan item changes |
 | `compacted` | the conversation is compacted; holds the items that replace it |
 | `rolled_back` | `/rollback N` |
 | `resumed` | the session is resumed |

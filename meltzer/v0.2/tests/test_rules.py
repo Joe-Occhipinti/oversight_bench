@@ -248,9 +248,11 @@ def test_evaluate(tmp_path):
     assert allowed is not None and allowed.decision == RuleDecision.ALLOW
     assert [r.pattern for r in allowed.rules] == [("cargo", "check"), ("git", "status")]
     assert rule_set.evaluate("cargo build") is None
+    assert rule_set.evaluate("cargo check && cargo build") is None
     assert rule_set.evaluate("cargo") is None
     assert rule_set.evaluate("cargo check-all") is None
     assert rule_set.evaluate("cargo check --grep ';'") is not None
+    assert rule_set.evaluate("cargo check --grep x; ls") is None
     assert rule_set.evaluate("cargo check > log.txt") is None
     forbidden = rule_set.evaluate("git status; rm -rf build")
     assert forbidden is not None and forbidden.decision == RuleDecision.FORBIDDEN

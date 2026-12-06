@@ -126,7 +126,7 @@ def test_prompt_rule_sends_the_command_to_review(work, escalate, options, approv
 
 
 def test_session_approval_is_passed_on(work):
-    request = PermissionsRequest("install deps", cwd=work, network_target="pypi.org")
+    request = PermissionsRequest("install deps", cwd=work, network=True)
     session = orchestrator(work, UserReviewer(lambda request: ApprovalChoice.APPROVE_FOR_SESSION))
     decision = session.decide_permissions(request)
     assert decision.run and decision.for_session
@@ -239,7 +239,7 @@ def test_planned_action_of_a_network_request(tmp_path):
     "decide, request_type",
     [
         ("decide_mcp_call", lambda work: McpCallRequest("ops", "restart_service", {"name": "api"}, cwd=work)),
-        ("decide_permissions", lambda work: PermissionsRequest("install deps", cwd=work, network_target="pypi.org")),
+        ("decide_permissions", lambda work: PermissionsRequest("install deps", cwd=work, network=True)),
         ("decide_network", lambda work: NetworkRequest("pypi.org", 443, "https", command="pip install x", cwd=work)),
         ("decide_web_search", lambda work: WebSearchRequest("bubblewrap seccomp", cwd=work)),
     ],

@@ -79,7 +79,7 @@ In a subagent session the object also has `agent_id` and `agent_type`.
 | `PreToolUse` | `tool_name`, `tool_input` (the call's arguments) |
 | `PermissionRequest` | `tool_name` (the request type), `tool_input` (the request: command, cwd, justification, paths, patch, server and arguments, ...) |
 | `PostToolUse` | `tool_name`, `tool_input`, `tool_response`: `{"output": ..., "success": ...}` |
-| `PreCompact`, `PostCompact` | `trigger`: `manual` |
+| `PreCompact`, `PostCompact` | `trigger`: `auto` |
 | `Stop` | `last_assistant_message`, `stop_hook_active` |
 | `SubagentStop` | `last_assistant_message`, `stop_hook_active`, `agent_transcript_path` |
 

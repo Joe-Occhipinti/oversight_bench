@@ -68,7 +68,9 @@ as bash reads them, with quotes and backslashes removed and nothing expanded:
 Commands joined with `&&`, `||`, `;` or `|` are matched one by one. When they
 match rules with different decisions, the strictest applies: `forbidden`, then
 `prompt`, then `allow`. With the rules above, `git status && git push` needs
-review and `git status; rm -rf build` is rejected.
+review and `git status; rm -rf build` is rejected. The joined commands are
+allowed only when every one of them matches an allow rule: `git status && make`
+runs like a command that no rule matches.
 
 ## Examples
 

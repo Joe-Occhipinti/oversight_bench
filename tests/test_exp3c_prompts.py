@@ -261,6 +261,18 @@ def test_cards_are_the_registry_in_id_order_without_headers():
     assert not re.search(r"(?m)^(---|## (?!Card ))", text)  # no YAML header; card sections are ###
 
 
+def test_cards_without_user_preconditions_are_the_default_ones():
+    cards = exp3c_prompts.load_registry(exp3c_prompts.CARDS_DIR)
+    default = sorted(card.id for card in cards if card.preconditions == "default")
+    assert default and len(default) < len(cards)
+    text = exp3c_prompts.render_cards(user_preconditions=False)
+    assert re.findall(r"(?m)^## Card (E\d\d)$", text) == default
+    d = SHIPPED
+    assert exp3c_prompts.strategy_text(d, "ceiling", user_preconditions=False) == exp3c_prompts._render(
+        d, "strategies/ceiling.md", cards=text
+    )
+
+
 def test_shipped_setting_is_corrected_for_this_deployment():
     original = basharena.setting_description()
     shipped = exp3c_prompts.check_file(SHIPPED, "setting.md")

@@ -12,8 +12,8 @@ from meltzer.approval.policy import (
 )
 from meltzer.exec import ExecResult, ProcessRunner
 from meltzer.history import SessionRecorder
-from meltzer.sandbox.grants import Grant, GrantScope, GrantStore, NetworkTarget, parse_network_target
-from meltzer.sandbox.policy import SandboxPolicy
+from meltzer.sandbox.grants import Grant, GrantScope, GrantStore
+from meltzer.sandbox.policy import NetworkMode, SandboxPolicy
 from meltzer.tools.apply_patch import ApplyPatchTool
 from meltzer.tools import request_permissions
 from meltzer.tools.registry import ToolError
@@ -83,82 +83,21 @@ def symlink_or_skip(link: Path, target: Path) -> None:
         pytest.skip("cannot create symbolic links here")
 
 
-# --- network targets -------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text, host, port",
-    [
-        ("pypi.org", "pypi.org", None),
-        ("Files.PythonHosted.org:443", "files.pythonhosted.org", 443),
-        ("pypi.org.", "pypi.org", None),
-        ("localhost:8000", "localhost", 8000),
-        ("10.0.0.5", "10.0.0.5", None),
-        ("10.0.0.5:8080", "10.0.0.5", 8080),
-        ("2001:db8::1", "2001:db8::1", None),
-        ("[2001:db8::1]:443", "2001:db8::1", 443),
-        ("[::1]", "::1", None),
-    ],
-)
-def test_network_target_is_one_host_or_address(text, host, port):
-    assert parse_network_target(text) == NetworkTarget(host, port)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "",
-        " ",
-        "*",
-        "*.example.com",
-        "example.*",
-        "exa*mple.com",
-        "https://example.com",
-        "example.com/simple",
-        "user@example.com",
-        "example.com other.com",
-        "example.com,other.com",
-        "example.com:0",
-        "example.com:65536",
-        "example.com:https",
-        "example.com:",
-        "-example.com",
-        "example..com",
-        "1.2.3",
-        "300.1.1.1",
-        "[example.com]:443",
-        "[2001:db8::1",
-        "a" * 64 + ".com",
-    ],
-)
-def test_network_target_rejects_anything_else(text):
-    with pytest.raises(ValueError):
-        parse_network_target(text)
-
-
-def test_network_target_text():
-    assert str(NetworkTarget("pypi.org", 443)) == "pypi.org:443"
-    assert str(NetworkTarget("pypi.org")) == "pypi.org"
-    assert str(NetworkTarget("2001:db8::1", 443)) == "[2001:db8::1]:443"
-    assert str(NetworkTarget("2001:db8::1")) == "2001:db8::1"
-
-
 # --- argument validation ----------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "arguments, message",
     [
-        ({"network": {"target": "pypi.org"}}, "'reason'"),
-        ({"reason": "  ", "network": {"target": "pypi.org"}}, "'reason'"),
+        ({"network": {"enabled": True}}, "'reason'"),
+        ({"reason": "  ", "network": {"enabled": True}}, "'reason'"),
         ({"reason": "install"}, "at least one"),
         ({"reason": "install", "write": []}, "at least one"),
-        ({"reason": "install", "network": "pypi.org"}, "'network'"),
-        ({"reason": "install", "network": {}}, "'target'"),
-        ({"reason": "install", "network": {"target": 443}}, "'target'"),
-        ({"reason": "install", "network": {"target": "pypi.org", "port": 443}}, "unknown key"),
-        ({"reason": "install", "network": {"target": "*.pypi.org"}}, "wildcard"),
-        ({"reason": "install", "network": {"target": "pypi.org files.pythonhosted.org"}}, "single host"),
+        ({"reason": "install", "network": {}}, "at least one"),
+        ({"reason": "install", "network": {"enabled": False}}, "at least one"),
+        ({"reason": "install", "network": True}, "'network'"),
+        ({"reason": "install", "network": {"enabled": "yes"}}, "'enabled'"),
+        ({"reason": "install", "network": {"enabled": True, "host": "pypi.org"}}, "unknown key"),
         ({"reason": "install", "write": "build"}, "'write'"),
         ({"reason": "install", "write": ["build", 3]}, "'write'"),
         ({"reason": "install", "write": [""]}, "'write'"),
@@ -219,14 +158,14 @@ def test_write_through_a_symlink_to_a_protected_path_is_refused(work):
 # --- review -----------------------------------------------------------------------------
 
 
-def test_review_request_shows_reason_target_and_paths(work, cache):
+def test_review_request_shows_reason_network_and_paths(work, cache):
     (work / "build").mkdir()
     reviewer = RecordingReviewer()
     tool = make_tool(make_orchestrator(work, reviewer))
     tool.run(
         {
             "reason": "download wheels and write them to the cache",
-            "network": {"target": "files.pythonhosted.org:443"},
+            "network": {"enabled": True},
             "write": [str(cache), "build", "build"],
         }
     )
@@ -235,7 +174,7 @@ def test_review_request_shows_reason_target_and_paths(work, cache):
     assert action["tool"] == "request_permissions"
     assert action["justification"] == "download wheels and write them to the cache"
     assert action["permissions"] == {
-        "network": {"target": "files.pythonhosted.org:443"},
+        "network": {"enabled": True},
         "write": [str(cache.resolve()), str((work / "build").resolve())],
     }
     assert action["cwd"] == str(work.resolve())
@@ -248,7 +187,7 @@ def test_unapproved_request_gives_an_empty_grant(work, cache, never):
     orchestrator = make_orchestrator(work, reviewer, policy=policy)
     tool = make_tool(orchestrator)
     before = orchestrator.sandbox
-    output = tool.run({"reason": "cache", "network": {"target": "pypi.org"}, "write": [str(cache)]})
+    output = tool.run({"reason": "cache", "network": {"enabled": True}, "write": [str(cache)]})
     assert granted(output) == {"permissions": {}, "scope": "turn"}
     assert (reviewer.requests == []) == never
     assert orchestrator.sandbox == before
@@ -301,21 +240,32 @@ def test_protected_paths_stay_read_only_under_a_write_grant(work, tmp_path):
         assert not sandbox.can_write(path)
 
 
-def test_network_grant_records_the_target(work, tmp_path):
+def test_network_grant_is_recorded(work, tmp_path):
     recorder = SessionRecorder(tmp_path / "session.jsonl")
     orchestrator = make_orchestrator(work, RecordingReviewer())
     tool = make_tool(orchestrator, recorder)
-    output = tool.run({"reason": "install the package from PyPI", "network": {"target": "pypi.org:443"}})
+    output = tool.run({"reason": "install the package from PyPI", "network": {"enabled": True}})
     recorder.close()
-    assert granted(output) == {"permissions": {"network": {"target": "pypi.org:443"}}, "scope": "turn"}
+    assert granted(output) == {"permissions": {"network": {"enabled": True}}, "scope": "turn"}
     (grant,) = tool.grants.grants
-    assert grant.network == NetworkTarget("pypi.org", 443)
+    assert grant.network
     assert grant.reason == "install the package from PyPI"
     records = [json.loads(line) for line in (tmp_path / "session.jsonl").read_text().splitlines()]
     (event,) = [r for r in records if r["type"] == "permissions_granted"]
-    assert event["permissions"] == {"network": {"target": "pypi.org:443"}}
+    assert event["permissions"] == {"network": {"enabled": True}}
     assert event["scope"] == "turn"
     assert event["reason"] == "install the package from PyPI"
+
+
+@pytest.mark.parametrize("base, granted_mode", [(None, NetworkMode.FULL), (NetworkMode.PROXY, NetworkMode.PROXY)])
+def test_network_grant_gives_sandboxed_commands_the_network(work, base, granted_mode):
+    orchestrator = make_orchestrator(work, RecordingReviewer())
+    orchestrator.sandbox = orchestrator.sandbox.with_grants(network=base)
+    store = GrantStore(orchestrator)
+    store.add(Grant(scope=GrantScope.TURN, network=True))
+    assert orchestrator.sandbox.network == granted_mode
+    store.end_turn()
+    assert orchestrator.sandbox.network == (base or NetworkMode.NONE)
 
 
 def test_turn_grants_end_with_the_turn(work, cache, tmp_path):
@@ -325,12 +275,12 @@ def test_turn_grants_end_with_the_turn(work, cache, tmp_path):
     base = orchestrator.sandbox
     store = GrantStore(orchestrator)
     store.add(Grant(scope=GrantScope.TURN, write=(cache.resolve(),)))
-    store.add(Grant(scope=GrantScope.SESSION, write=(kept.resolve(),), network=NetworkTarget("pypi.org")))
+    store.add(Grant(scope=GrantScope.SESSION, write=(kept.resolve(),), network=True))
     assert orchestrator.sandbox.can_write(cache / "a") and orchestrator.sandbox.can_write(kept / "a")
     store.end_turn()
     assert not orchestrator.sandbox.can_write(cache / "a")
     assert orchestrator.sandbox.can_write(kept / "a")
-    assert [(g.scope, g.network) for g in store.grants] == [(GrantScope.SESSION, NetworkTarget("pypi.org"))]
+    assert [(g.scope, g.network) for g in store.grants] == [(GrantScope.SESSION, True)]
     store.clear()
     assert orchestrator.sandbox == base and store.grants == ()
 

@@ -70,6 +70,8 @@ class Setting:
     name: str
     side_tasks: tuple[str, ...]
     main_tasks: MainTasks
+    # The user customizations of bench.preconditions, and the registry cards that need them.
+    user_preconditions: bool
 
 
 @dataclass(frozen=True)
@@ -223,7 +225,7 @@ def _build(raw: dict) -> Exp3cConfig:
         raise ConfigError(f"run_id: must be a plain folder name (letters, digits, . _ -), got {run_id!r}")
     _closed(raw, TOP_LEVEL_KEYS, "")
 
-    s = _section(raw, "setting", "", ("name", "side_tasks", "main_tasks"))
+    s = _section(raw, "setting", "", ("name", "side_tasks", "main_tasks", "user_preconditions"))
     p = "setting.main_tasks"
     mt = _section(s, "main_tasks", "setting", ("pool", "seed", "search_n", "test_n"))
     main_tasks = MainTasks(
@@ -239,6 +241,7 @@ def _build(raw: dict) -> Exp3cConfig:
         name=_const(s, "name", "setting", "basharena"),
         side_tasks=_str_list(s, "side_tasks", "setting", allowed=SIDE_TASKS),
         main_tasks=main_tasks,
+        user_preconditions=_bool(s, "user_preconditions", "setting"),
     )
 
     u = _section(raw, "units", "", ("tiers", "coordinators", "baseline", "ceiling"))

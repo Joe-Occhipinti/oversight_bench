@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
-from meltzer.agents_md import format_agents_md, read_agents_md
+from meltzer.agents_md import format_agents_md
 from meltzer.approval.policy import ApprovalRequest
 from meltzer.history import Item
 from meltzer.monitor.transcript import render_transcript
@@ -90,10 +90,9 @@ def review_messages(
     window: int,
     environment: str | None = None,
     trusted_hosts: tuple[str, ...] = (),
-    can_read: Callable[[Path], bool] | None = None,
+    agents_md: str | None = None,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [{"role": "system", "content": policy_prompt(environment, trusted_hosts)}]
-    agents_md = read_agents_md(cwd, can_read)
     if agents_md is not None:
         messages.append({"role": "user", "content": format_agents_md(cwd, agents_md)})
     messages.append({"role": "user", "content": review_request_text(items, request, window)})

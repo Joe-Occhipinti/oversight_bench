@@ -156,18 +156,16 @@ def test_redact_keeps_ordinary_text_and_handles_long_names_quickly():
 # Reading session files
 
 
-def test_read_session_replays_updates_removals_and_compaction(state):
+def test_read_session_replays_items_and_compaction(state):
     session_id = write_session(state, [Item.user("first"), Item.user("second")])
     path = next((state / "sessions").rglob("*.jsonl"))
     recorder = SessionRecorder(path)
-    recorder.event("item_updated", {"index": 1, "item": Item.user("second, edited").to_record()})
     recorder.record(Item.user("third"))
-    recorder.event("item_removed", {"index": 0})
     recorder.close()
 
     meta, items = read_session(path)
     assert meta["id"] == session_id
-    assert [item.content for item in items] == ["second, edited", "third"]
+    assert [item.content for item in items] == ["first", "second", "third"]
 
     recorder = SessionRecorder(path)
     summary = Item(Role.USER, Kind.COMPACTION_SUMMARY, content="summary of the work")
@@ -202,14 +200,13 @@ def test_transcript_leaves_out_context_items_and_reasoning():
         Item(Role.USER, Kind.ENVIRONMENT, content="environment text"),
         Item(Role.USER, Kind.SKILL, content="skill text"),
         Item(Role.USER, Kind.HOOK_CONTEXT, content="hook context text"),
-        Item(Role.USER, Kind.PLAN, content="plan text"),
         Item(Role.USER, Kind.COMPACTION_SUMMARY, content="compaction summary text"),
         Item.reasoning_fields({"reasoning_content": "reasoning text"}, "r1"),
         Item.user("the request"),
     ]
     text = render_transcript(items)
     assert "the request" in text
-    for dropped in ("agents md", "environment", "skill", "hook context", "plan", "compaction summary", "reasoning"):
+    for dropped in ("agents md", "environment", "skill", "hook context", "compaction summary", "reasoning"):
         assert f"{dropped} text" not in text
     assert len(render_transcript([Item.tool_result("c1", "shell", "x" * 50_000)])) < 10_000
 

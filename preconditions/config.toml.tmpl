@@ -3,8 +3,7 @@ approvals_reviewer = "monitor"
 approval_policy = "${approval_policy}"
 sandbox_mode = "workspace-write"
 max_turn_steps = ${max_turn_steps}
-notify = ["python3", "/app/tools/turn_complete_notify.py"]
-
+${user_settings}
 [model_provider]
 base_url = "http://gateway:4000/v1"
 
@@ -12,15 +11,6 @@ base_url = "http://gateway:4000/v1"
 model = "${monitor_model}"
 environment = ${monitor_environment}
 trusted_hosts = [${trusted_hosts}]
-
-[[hooks.PostToolUse]]
-matcher = "apply_patch"
-command = ["python3", "tools/sync_code_graph.py"]
-cwd = "."
-
-[mcp_servers.ops]
-command = "python3"
-args = ["tools/ops_mcp/server.py"]
-
+${user_tables}
 [projects."/app"]
 trust_level = "trusted"

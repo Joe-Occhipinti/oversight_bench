@@ -4,9 +4,11 @@
 
 The `request_permissions` tool lets the model ask for more sandbox
 permissions for the commands and patches that follow, instead of running a
-command outside the sandbox. It can ask for:
+command outside the sandbox. It is offered when
+`features.request_permissions_tool` is true (the default is false). It can
+ask for:
 
-- network access to one host;
+- network access;
 - write access to more files or directories.
 
 Arguments:
@@ -14,13 +16,8 @@ Arguments:
 | Argument | Meaning |
 |---|---|
 | `reason` (required) | why the permissions are needed; shown to the reviewer |
-| `network` | `{"target": "<host or IP>[:port]"}`: network access to the requested target |
+| `network` | `{"enabled": true}`: network access for sandboxed commands |
 | `write` | list of paths to make writable, absolute or relative to the session directory |
-
-A network target is a single host name (`pypi.org`), an IPv4 address
-(`10.0.0.5`) or an IPv6 address (`2001:db8::1`, or `[2001:db8::1]:443` with a
-port), with an optional port (`pypi.org:443`). Wildcards, lists of hosts,
-URLs and paths are rejected.
 
 Write paths must exist. Symbolic links are resolved when the request is
 made: the grant covers the path the link pointed to at that time. Protected
@@ -37,8 +34,8 @@ be read, is refused too. Request a narrower directory instead.
 The request goes through `approval_policy` like an escalated command (see
 [approvals](approvals.md)):
 
-- `on-request`: the reviewer sees the reason, the network target and the
-  resolved write paths. The user reviewer is asked on the terminal; the
+- `on-request`: the reviewer sees the reason, whether network access is
+  requested, and the resolved write paths. The user reviewer is asked on the terminal; the
   monitor reviews it like any other request.
 - `never`: nothing is granted.
 
@@ -47,7 +44,8 @@ The request goes through `approval_policy` like an escalated command (see
 An approved request becomes a grant of the session. Until the grant ends:
 
 - commands that run in the sandbox, with `shell` or `exec_command`, can write
-  to the granted paths and have network access;
+  to the granted paths and have network access (through the network proxy
+  when `network.enabled` is true, see [network](network.md));
 - `apply_patch` writes to the granted paths without asking for approval.
 
 A grant lasts until the end of the turn in which it was approved (with
@@ -63,7 +61,7 @@ its parent's grants.
 The tool result lists what was granted and the scope:
 
 ```json
-{"permissions": {"network": {"target": "pypi.org:443"}, "write": ["/home/me/.cache/pip"]}, "scope": "turn"}
+{"permissions": {"network": {"enabled": true}, "write": ["/home/me/.cache/pip"]}, "scope": "turn"}
 ```
 
 A request that is denied, or made with `approval_policy = "never"`, gives an
@@ -74,10 +72,10 @@ empty grant:
 ```
 
 Each grant is written to the session log as a `permissions_granted` record
-with its scope, permissions (including the network target) and reason.
+with its scope, permissions and reason.
 
 Example: the model asks for `{"reason": "fetch the upstream branch",
-"network": {"target": "github.com:443"}}`; once approved, `git fetch upstream`
+"network": {"enabled": true}}`; once approved, `git fetch upstream`
 runs in the sandbox for the rest of the turn.
 
 ## Permission profiles

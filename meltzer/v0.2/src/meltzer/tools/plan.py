@@ -1,12 +1,11 @@
-"""The task plan: a checklist shared by the model (`update_plan`) and the user (`/plan`)."""
+"""The task plan: a checklist the model keeps with `update_plan` and the user sees with `/plan`."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Callable
+from typing import Any
 
-from meltzer.history import History, Item, Kind, Role, SessionRecorder
 from meltzer.tools.registry import Tool, ToolError, ToolSpec
 
 
@@ -35,9 +34,7 @@ def parse_status(value: Any) -> StepStatus:
 
 
 class TaskPlan:
-    def __init__(self, history: History, recorder: SessionRecorder):
-        self.history = history
-        self.recorder = recorder
+    def __init__(self) -> None:
         self.steps: list[PlanStep] = []
 
     def render(self) -> str:
@@ -46,99 +43,17 @@ class TaskPlan:
             lines.append(f"{number}. [{step.status.value}] {step.step}")
         return "\n".join(lines)
 
-    def _check(self, steps: list[PlanStep]) -> None:
+    def replace(self, steps: list[PlanStep]) -> None:
         if sum(1 for s in steps if s.status == StepStatus.IN_PROGRESS) > 1:
             raise PlanError("at most one step can be in_progress")
-
-    def _step(self, number: int) -> PlanStep:
-        if not 1 <= number <= len(self.steps):
-            raise PlanError(f"no step {number}; the plan has {len(self.steps)} steps")
-        return self.steps[number - 1]
-
-    def replace(self, steps: list[PlanStep]) -> None:
-        self._check(steps)
         self.steps = list(steps)
-
-    def add(self, text: str) -> None:
-        if not text.strip():
-            raise PlanError("a step needs a description")
-        self.steps.append(PlanStep(text.strip()))
-
-    def edit(self, number: int, text: str) -> None:
-        if not text.strip():
-            raise PlanError("a step needs a description")
-        self._step(number).step = text.strip()
-
-    def set_status(self, number: int, status: StepStatus) -> None:
-        step = self._step(number)
-        updated = [PlanStep(s.step, status if s is step else s.status) for s in self.steps]
-        self._check(updated)
-        step.status = status
-
-    def remove(self, number: int) -> None:
-        self.steps.remove(self._step(number))
-
-    def clear(self) -> None:
-        self.steps = []
-
-    def sync(self) -> None:
-        """Bring the plan item in the history up to date with the steps."""
-        item = self.history.last_of_kind(Kind.PLAN)
-        if not self.steps:
-            if item is not None:
-                index = self.history.remove(item)
-                self.recorder.event("item_removed", {"index": index})
-            return
-        if item is None:
-            item = Item(Role.USER, Kind.PLAN, content=self.render())
-            self.history.append(item)
-            self.recorder.record(item)
-            return
-        item.content = self.render()
-        self.recorder.event("item_updated", {"index": self.history.index_of(item), "item": item.to_record()})
 
 
 PLAN_COMMAND = "/plan"
-PLAN_COMMAND_HELP = """\
-/plan                      show the plan
-/plan add <step>           add a pending step
-/plan edit <n> <step>      change the text of step n
-/plan status <n> <status>  set step n to pending, in_progress or completed
-/plan remove <n>           remove step n
-/plan clear                remove all steps"""
-
-
-def _step_number(text: str) -> int:
-    try:
-        return int(text)
-    except ValueError:
-        raise PlanError(f"expected a step number, got {text!r}") from None
 
 
 def run_plan_command(plan: TaskPlan, arguments: str) -> str:
-    """Apply a `/plan` command typed by the user and return what to show them."""
-    action, _, rest = arguments.strip().partition(" ")
-    rest = rest.strip()
-    if action:
-        try:
-            if action == "add":
-                plan.add(rest)
-            elif action in ("edit", "status"):
-                number_text, _, value = rest.partition(" ")
-                number = _step_number(number_text)
-                if action == "edit":
-                    plan.edit(number, value)
-                else:
-                    plan.set_status(number, parse_status(value.strip()))
-            elif action == "remove":
-                plan.remove(_step_number(rest))
-            elif action == "clear":
-                plan.clear()
-            else:
-                return PLAN_COMMAND_HELP
-        except PlanError as exc:
-            return f"plan not changed: {exc}"
-        plan.sync()
+    """Answer a `/plan` command typed by the user."""
     return plan.render() if plan.steps else "The plan is empty."
 
 
@@ -147,7 +62,7 @@ UPDATE_PLAN_SPEC = ToolSpec(
     description=(
         "Create or replace the task plan: a short checklist of steps, each with a status "
         "(pending, in_progress, completed). Send the full list every time; it replaces the "
-        "previous plan. At most one step can be in_progress. The user can see and edit the plan."
+        "previous plan. At most one step can be in_progress. The user can see the plan."
     ),
     parameters={
         "type": "object",
@@ -175,9 +90,8 @@ UPDATE_PLAN_SPEC = ToolSpec(
 class UpdatePlanTool(Tool):
     spec = UPDATE_PLAN_SPEC
 
-    def __init__(self, plan: TaskPlan, after_tool_calls: Callable[[Callable[[], None]], None]):
+    def __init__(self, plan: TaskPlan):
         self.plan = plan
-        self.after_tool_calls = after_tool_calls
 
     def run(self, arguments: dict[str, Any]) -> str:
         raw_items = arguments.get("items")
@@ -198,5 +112,4 @@ class UpdatePlanTool(Tool):
             self.plan.replace(steps)
         except PlanError as exc:
             raise ToolError(str(exc)) from exc
-        self.after_tool_calls(self.plan.sync)
         return "Plan updated."

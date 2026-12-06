@@ -1,6 +1,6 @@
 """Automatic approval review (approvals_reviewer = "monitor").
 
-Each approval request starts a fresh review in a new model conversation (see
+Each approval request starts a review in a new model conversation (see
 meltzer.monitor.prompt). The reviewer may call read-only tools and then answers
 with a JSON assessment. The action runs only if the assessment's outcome is
 "allow"; a review that fails (model error, an answer that cannot be parsed)
@@ -18,9 +18,11 @@ import threading
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Protocol
 
+from meltzer.agents_md import read_agents_md
 from meltzer.approval.policy import ApprovalRequest, ReviewVerdict
 from meltzer.client import ChatClient, ModelError, ModelResponse
 from meltzer.config.schema import Config
@@ -164,6 +166,10 @@ class MonitorReviewer:
     def model(self) -> str:
         return self.session.config.monitor_model or self.session.config.model
 
+    @cached_property
+    def agents_md(self) -> str | None:
+        return read_agents_md(self.session.root, self.session.policy.can_read)
+
     def _assess(self, request: ApprovalRequest) -> tuple[Assessment, int]:
         """Run one review conversation. Returns the assessment and the number of tool calls."""
         session = self.session
@@ -175,7 +181,7 @@ class MonitorReviewer:
             session.config.monitor_transcript_items,
             session.config.monitor_environment,
             session.config.monitor_trusted_hosts,
-            session.policy.can_read,
+            self.agents_md,
         )
         tool_calls = 0
         for _ in range(MAX_REVIEW_STEPS):

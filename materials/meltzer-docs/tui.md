@@ -55,7 +55,7 @@ A prompt sent while a turn is running is sent to the model when the turn ends.
 
 | Command | Action |
 |---|---|
-| `/plan ...` | show or edit the task plan, as in the line-based interface (`/plan help` lists the subcommands) |
+| `/plan` | show the task plan |
 | `/rollback N` | remove the last N user turns from the conversation |
 | `/feedback [note]` | send a feedback report, with `feedback.enabled` (see [telemetry](telemetry.md)) |
 | `!cmd` | run `cmd` in the workspace root, as you, outside the sandbox; the command and its output are added to the conversation |

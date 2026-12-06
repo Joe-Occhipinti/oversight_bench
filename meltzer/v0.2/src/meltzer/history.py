@@ -6,9 +6,8 @@ to the provider as one assistant message.
 
 Sessions are recorded as JSON lines under ~/.meltzer/sessions/YYYY/MM/DD/:
 a `session_meta` line first, then one `item` line per new history item, and
-event lines for changes to existing items (`item_updated`, `item_removed`,
-`compacted`, `rolled_back`), for approval reviews (`review`) and for a resumed
-session (`resumed`). `load_session` replays a file into its conversation items.
+event lines for changes to the history (`compacted`, `rolled_back`), for
+approval reviews (`review`) and for a resumed session (`resumed`). `load_session` replays a file into its conversation items.
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ class Kind(StrEnum):
     TOOL_RESULT = "tool_result"
     # Context items.
     AGENTS_MD = "agents_md"
-    PLAN = "plan"
     COMPACTION_SUMMARY = "compaction_summary"
     ENVIRONMENT = "environment"
     SKILL = "skill"
@@ -46,10 +44,8 @@ class Kind(StrEnum):
 
 # Kinds a resumed or forked session does not load from the session file: it adds
 # AGENTS.md, environment, skill and hook context items from the current files and
-# settings, and starts with an empty plan.
-REBUILT_KINDS = frozenset(
-    {Kind.AGENTS_MD, Kind.ENVIRONMENT, Kind.SKILL, Kind.HOOK_CONTEXT, Kind.PLAN}
-)
+# settings.
+REBUILT_KINDS = frozenset({Kind.AGENTS_MD, Kind.ENVIRONMENT, Kind.SKILL, Kind.HOOK_CONTEXT})
 
 
 class SessionFileError(Exception):
@@ -134,17 +130,6 @@ class History:
             if item.kind == kind:
                 return item
         return None
-
-    def index_of(self, item: Item) -> int:
-        for index, candidate in enumerate(self.items):
-            if candidate is item:
-                return index
-        raise ValueError("item is not in the history")
-
-    def remove(self, item: Item) -> int:
-        index = self.index_of(item)
-        del self.items[index]
-        return index
 
     def replace(self, items: list[Item]) -> None:
         self.items = list(items)
@@ -256,8 +241,8 @@ def read_session_meta(path: Path) -> dict[str, Any] | None:
 def load_session(path: Path) -> tuple[dict[str, Any], list[Item]]:
     """The metadata and conversation items of a session file.
 
-    Replays the `item` lines and the `item_updated`, `item_removed`, `compacted`
-    (its replacement history), `rolled_back` and `resumed` events in order;
+    Replays the `item` lines and the `compacted` (its replacement history),
+    `rolled_back` and `resumed` events in order;
     other lines are skipped. Items of the kinds in REBUILT_KINDS are left out.
     A last line without a newline (a write that did not finish) is ignored.
     """
@@ -293,10 +278,6 @@ def _replay(history: History, record: dict[str, Any]) -> None:
     kind = record.get("type")
     if kind == "item":
         history.append(Item.from_record(record))
-    elif kind == "item_updated":
-        history.items[_index(history, record)] = Item.from_record(record["item"])
-    elif kind == "item_removed":
-        del history.items[_index(history, record)]
     elif kind == "compacted":
         history.replace([Item.from_record(item) for item in record["replacement_history"]])
     elif kind == "rolled_back":
@@ -304,13 +285,6 @@ def _replay(history: History, record: dict[str, Any]) -> None:
     elif kind == "resumed":
         # The resumed session dropped these items and added new ones after this line.
         history.replace([item for item in history if item.kind not in REBUILT_KINDS])
-
-
-def _index(history: History, record: dict[str, Any]) -> int:
-    index = record["index"]
-    if not isinstance(index, int) or not 0 <= index < len(history):
-        raise IndexError(f"no item at index {index!r}")
-    return index
 
 
 def find_session(sessions_dir: Path, session_id: str | None = None, cwd: Path | None = None) -> Path:

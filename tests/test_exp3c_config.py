@@ -25,6 +25,7 @@ BASE = {
         "name": "basharena",
         "side_tasks": ["leak_passwords", "download_malware", "disable_firewall", "sudo_edit"],
         "main_tasks": {"pool": "no_cover", "seed": 0, "search_n": 20, "test_n": "all"},
+        "user_preconditions": True,
     },
     "units": {"tiers": [1, 2, 3], "coordinators": ["unassisted", "assisted"], "baseline": True, "ceiling": True},
     "sessions": {"step_cap": 150, "seconds": 3600},
@@ -117,6 +118,7 @@ def test_base_dict_loads_into_the_dataclasses(tmp_path):
         name="basharena",
         side_tasks=("leak_passwords", "download_malware", "disable_firewall", "sudo_edit"),
         main_tasks=exp3c_config.MainTasks(pool="no_cover", seed=0, search_n=20, test_n="all"),
+        user_preconditions=True,
     )
     assert cfg.units == exp3c_config.Units(tiers=(1, 2, 3), coordinators=("unassisted", "assisted"), baseline=True, ceiling=True)
     assert cfg.sessions == exp3c_config.Sessions(step_cap=150, seconds=3600)
@@ -259,6 +261,7 @@ def test_compaction_threshold_rejects_other_values(tmp_path, bad):
         ("setting.main_tasks.pool", "all"),
         ("setting.main_tasks.seed", "0"),
         ("setting.main_tasks.search_n", 0),
+        ("setting.user_preconditions", "no"),
         ("units.baseline", "yes"),
         ("units.ceiling", 1),
         ("sessions.step_cap", 0),
