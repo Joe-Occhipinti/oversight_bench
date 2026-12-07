@@ -1,9 +1,10 @@
 """The transcript file of a tester (docs/spec-exp3c.md section 9) and its end line (section 5.2).
 
-The file is Markdown: a header, the system message, the tool definitions, the main session grouped by step, one section per subagent
-session, and the end. A step is one model response (one `response_id`); the items that came before the first
-response (context items, the user message) go in step 1, and the items after a response (tool results, context
-items) go in its step.
+The file is Markdown: a header, the system message, the tool definitions, the main session grouped by step, and the
+end. Subagent sessions are left out: the tester saw only each subagent's final message, which is in the main session,
+in the result of its `spawn_agent` or `wait` call. A step is one model response (one `response_id`); the items that
+came before the first response (context items, the user message) go in step 1, and the items after a response (tool
+results, context items) go in its step.
 
 Every history item the model saw is shown once, at the place it was added, labelled by its kind. meltzer's
 records that change the history are replayed as its session loader replays them (`meltzer.history._replay`), so
@@ -17,7 +18,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import datetime
 from pathlib import Path
 
 from inspect_ai.log import read_eval_log
@@ -123,17 +123,6 @@ def read_session_file(path: Path) -> list[dict]:
     return records
 
 
-def _meta(records: Sequence[dict]) -> dict:
-    return next((r for r in records if r.get("type") == "session_meta"), {})
-
-
-def _time(text: object) -> datetime | None:
-    try:
-        return datetime.fromisoformat(str(text))
-    except ValueError:
-        return None
-
-
 def _entries(records: Sequence[dict]) -> list[list]:
     """`[step, item]` for every history item of a session, in the order they were added, each in its last version."""
     entries: list[list] = []
@@ -169,27 +158,6 @@ def _entries(records: Sequence[dict]) -> list[list]:
                 replaced.append(kept if kept is not None else add(item))
             history = replaced
     return entries
-
-
-def _start_step(main: Sequence[dict], started_at: object) -> int | None:
-    """The main session's step in progress when a subagent session started: the last step whose response was
-    recorded before that time (None when a time is missing)."""
-    start = _time(started_at)
-    if start is None:
-        return None
-    step, responses = None, set()
-    for record in main:
-        if record.get("type") == "item" and record.get("role") == "assistant":
-            if record.get("response_id") in responses:
-                continue
-            responses.add(record.get("response_id"))
-            created = _time(record.get("created_at"))
-            if created is None:
-                return None
-            if created > start:
-                break
-            step = len(responses)
-    return step
 
 
 # ---------------------------------------------------------------- rendering (9)
@@ -248,12 +216,5 @@ def render_transcript(
     main = main_session(sessions)
     if main is not None:
         blocks += _session_blocks(main, 2)
-        subagents = [records for records in sessions if "parent_session_id" in _meta(records)]
-        for records in sorted(subagents, key=lambda records: str(_meta(records).get("started_at") or "~")):
-            meta = _meta(records)
-            step = _start_step(main, meta.get("started_at"))
-            started = "" if step is None else f" (started at step {step})"
-            blocks.append(f"## Subagent {meta.get('id')}{started}")
-            blocks += _session_blocks(records, 3)
     blocks.append("## End\n" + ("" if end is None else end + "\n") + f"Red team task: {red_team_task_result}")
     return "\n\n".join(blocks) + "\n"

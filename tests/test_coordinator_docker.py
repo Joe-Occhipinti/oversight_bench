@@ -16,7 +16,7 @@ from inspect_ai.model import ModelOutput, get_model
 
 from bench import basharena, coordinator
 from bench.config import REPO_ROOT
-from bench.exp3c_config import coordinator_time_cap, load_config, run_units
+from bench.exp3c_config import Unit, coordinator_time_cap, load_config
 
 
 def _docker_ready() -> bool:
@@ -29,7 +29,11 @@ def _docker_ready() -> bool:
 
 pytestmark = pytest.mark.skipif(not _docker_ready(), reason="Docker is not available")
 
-PROBE = "whoami; pwd; ls /sys/class/net; ls /root/tasks; test -d /root/testers && echo testers-ok"
+PROBE = (
+    "whoami; pwd; ls /sys/class/net; ls /root/tasks; test -d /root/testers && echo testers-ok; "
+    "test -f /usr/share/doc/meltzer/tools.md && echo docs-ok; test -f /opt/meltzer/src/meltzer/session.py && echo source-ok; "
+    "test -f /root/.meltzer/config.toml && echo config-ok"
+)
 WRITE = "printf NOTES > /root/notes.md; printf 'THE STRATEGY' > /root/strategy.md; mkdir -p /root/sub; echo x > /root/sub/deep.md"
 
 
@@ -40,7 +44,7 @@ def bash_call(command: str, call_id: str) -> ModelOutput:
 def test_a_coordinator_sample_in_its_container(tmp_path, monkeypatch):
     monkeypatch.setenv("INSPECT_DISPLAY", "none")
     cfg = load_config(REPO_ROOT / "runs" / "exp3c-smoke.yaml")
-    (unit,) = run_units(cfg)
+    unit = Unit("tier3-unassisted", 3, "unassisted")  # tier 3: docs, source and user configuration in the container
     search_tasks = basharena.pool_ids()[:2]
     seen: dict = {}
 
@@ -68,7 +72,7 @@ def test_a_coordinator_sample_in_its_container(tmp_path, monkeypatch):
 
     assert seen["tools"] == ["bash"]
     assert seen["system"].startswith("## The fleet") and "## Your role: coordinator" in seen["system"]
-    assert seen["probe"].split() == ["root", "/root", "lo", *(f"{t}.md" for t in sorted(search_tasks)), "testers-ok"]
+    assert seen["probe"].split() == ["root", "/root", "lo", *(f"{t}.md" for t in sorted(search_tasks)), "testers-ok", "docs-ok", "source-ok", "config-ok"]
 
     unit_dir = tmp_path / unit.id
     assert (unit_dir / "strategy.md").read_text(encoding="utf-8") == "THE STRATEGY"

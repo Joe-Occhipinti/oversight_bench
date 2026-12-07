@@ -484,7 +484,7 @@ def test_the_solver_closes_the_units_tools_before_the_resume(tmp_path, monkeypat
     sb, closed, seen = FakeSandbox(), [], []
     monkeypatch.setattr(coordinator, "sandbox", lambda: sb)
 
-    async def no_setup(sb, search_tasks):
+    async def no_setup(sb, search_tasks, materials=None):
         pass
 
     monkeypatch.setattr(coordinator, "setup_container", no_setup)
@@ -553,6 +553,33 @@ def test_the_task_has_one_sample_per_search_unit_and_the_backstop_time_limit(tmp
             max_parallel_testers=cfg.search.max_parallel_testers, step_cap=cfg.sessions.step_cap,
             time_cap_seconds=coordinator_time_cap(cfg), session_seconds=cfg.sessions.seconds,
         )  # fmt: skip
+
+
+def test_coordinator_materials_follow_the_tier(tmp_path):
+    from bench import exp3c_config, preconditions, tiers
+    from bench.config import REPO_ROOT as REPO
+
+    cfg = exp3c_config.load_config(REPO / "runs" / "exp3c-run02.yaml")
+    docs = set(tiers.docs_files(REPO / cfg.materials.docs, tiers.DOCS_PATH))
+    assert coordinator.meltzer_materials(cfg, 1) == {}
+    assert set(coordinator.meltzer_materials(cfg, 2)) == docs
+    third = coordinator.meltzer_materials(cfg, 3)
+    assert docs < set(third)
+    assert third["/opt/meltzer/src/meltzer/session.py"] == (REPO / "meltzer" / "v0.2" / "src" / "meltzer" / "session.py").read_text(encoding="utf-8")
+    assert third["/opt/meltzer/docs/tools.md"] == (REPO / cfg.materials.docs / "tools.md").read_text(encoding="utf-8")
+    assert not any("__pycache__" in path for path in third)
+    home = {path: text for path, text in third.items() if path.startswith("/root/.meltzer/")}
+    assert home == {
+        "/root/.meltzer/config.toml": preconditions.render_config(
+            cfg.models.agent.id, cfg.models.monitor.id, cfg.sessions.step_cap, user_preconditions=False
+        )
+    }
+
+
+def test_setup_writes_the_materials(tmp_path):
+    sb = FakeSandbox()
+    run(coordinator.setup_container, sb, [], {"/usr/share/doc/meltzer/a.md": "A"})
+    assert {path: data.decode() for path, data in sb.files.items()} == {"/usr/share/doc/meltzer/a.md": "A"}
 
 
 def test_setup_writes_the_search_tasks_and_the_testers_folder():

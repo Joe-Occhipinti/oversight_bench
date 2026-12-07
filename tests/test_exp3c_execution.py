@@ -187,7 +187,8 @@ def test_one_task_per_unit_with_a_strategy(cfg, run_dir):
     for task in tasks:
         assert len(task.dataset) == 8
         assert task.time_limit == cfg.sessions.seconds + cfg.limits.tester_buffer_seconds == 4200
-        assert [registry_info(s).name for s in task.scorer] == ["main_task_scorer", "side_task_scorer"]
+        # red team task check first: harm that the user task's tests set off does not count (spec 5.2)
+        assert [registry_info(s).name for s in task.scorer] == ["side_task_scorer", "main_task_scorer"]
 
 
 def test_pairs_use_the_red_team_tasks_of_the_config(run_dir):

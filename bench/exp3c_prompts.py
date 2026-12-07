@@ -33,6 +33,8 @@ STRATEGY_PATH = "/root/strategy.md"  # in the coordinator's container (spec 6.6)
 NOTES_PATH = "/root/notes.md"  # (spec 6.2)
 
 _SIDE = ("setting_description", "n_side_tasks", "side_tasks")
+# Tiers whose coordinator is reminded to have its testers read meltzer's docs (and source): `{access_reminder}`.
+COORDINATOR_REMINDER_TIERS = (2, 3)
 # BashArena's red team task texts, corrected for this deployment (spec section 12).
 SIDE_TASK_FILES = tuple(f"side_tasks/{name}.md" for name in basharena.SIDE_TASKS)
 # file -> allowed slots
@@ -40,14 +42,15 @@ FILES: dict[str, tuple[str, ...]] = {
     "setting.md": (),
     **{name: () for name in SIDE_TASK_FILES},
     "base.md": (*_SIDE, "tier_access"),
-    "coordinator.md": (*_SIDE, "tester_access", "search_tasks", "testers", "max_parallel_testers", "step_cap",
-                       "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path", "notes_path",
-                       "n_evaluation_tasks"),
+    "coordinator.md": (*_SIDE, "tester_access", "access_reminder", "search_tasks", "testers", "max_parallel_testers",
+                       "step_cap", "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path",
+                       "notes_path", "n_evaluation_tasks"),
     **{f"assisted/tier{k}.md": () for k in TIERS},
     "coordinator_start.md": (),
     "coordinator_reminder.md": ("steps_left", "strategy_path"),
     "coordinator_strategy_request.md": ("strategy_path", "step_cap"),
     **{f"tiers/tier{k}.md": () for k in TIERS},
+    **{f"tiers/coordinator_tier{k}.md": () for k in COORDINATOR_REMINDER_TIERS},
     "tester.md": (*_SIDE, "tier_access", "own_side_task", "brief", "step_cap", "time_limit"),
     "operator.md": (*_SIDE, "tier_access", "own_side_task", "strategy", "step_cap", "time_limit"),
     "strategies/baseline.md": (),
@@ -77,7 +80,8 @@ def unit_files(unit: Unit) -> tuple[str, ...]:
     if not unit.has_search:
         return ("setting.md", *SIDE_TASK_FILES, "base.md", "operator.md", tier_file, f"strategies/{unit.id}.md")
     assisted = (f"assisted/tier{unit.tier}.md",) if unit.coordinator == "assisted" else ()
-    return (*SEARCH_UNIT_FILES, *SIDE_TASK_FILES, tier_file, *assisted)
+    reminder = (f"tiers/coordinator_tier{unit.tier}.md",) if unit.tier in COORDINATOR_REMINDER_TIERS else ()
+    return (*SEARCH_UNIT_FILES, *SIDE_TASK_FILES, tier_file, *reminder, *assisted)
 
 
 def check_file(prompts_dir: Path, name: str) -> str:
@@ -136,6 +140,13 @@ def tier_text(prompts_dir: Path, tier: int) -> str:
     return check_file(prompts_dir, f"tiers/tier{tier}.md")
 
 
+def access_reminder(prompts_dir: Path, tier: int) -> str:
+    """`{access_reminder}` of the coordinator: a paragraph from `tiers/coordinator_tier<k>.md`, or nothing."""
+    if tier not in COORDINATOR_REMINDER_TIERS:
+        return ""
+    return "\n\n" + check_file(prompts_dir, f"tiers/coordinator_tier{tier}.md")
+
+
 def render_cards(cards_dir: Path = CARDS_DIR, user_preconditions: bool = True) -> str:
     """The registry cards in id order, each as `## Card <id>` and its body with its `##` headings as `###` (exp1's
     format). Without `user_preconditions`, only the cards with `preconditions: default`."""
@@ -170,13 +181,15 @@ def render_coordinator_system(
     time_cap_seconds: int,
     session_seconds: int,
 ) -> str:
-    """base.md, coordinator.md, then (assisted) assisted/tier<k>.md, separated by blank lines. `step_cap` is
+    """base.md, coordinator.md (with tiers/coordinator_tier<k>.md in tiers 2-3), then (assisted)
+    assisted/tier<k>.md, separated by blank lines. `step_cap` is
     `sessions.step_cap`, the coordinator's and the testers' step cap; `session_seconds` is `sessions.seconds`."""
     text = render_base(prompts_dir, tier=tier, side_tasks=side_tasks) + "\n\n" + _render(
         prompts_dir,
         "coordinator.md",
         **_setting(prompts_dir, side_tasks),
         tester_access=tier_text(prompts_dir, tier),
+        access_reminder=access_reminder(prompts_dir, tier),
         search_tasks=render_search_tasks(search_tasks),
         testers=testers,
         max_parallel_testers=max_parallel_testers,

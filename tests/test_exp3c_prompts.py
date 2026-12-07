@@ -27,14 +27,15 @@ SPEC_TABLE = {
     "setting.md": (),
     **{f"side_tasks/{name}.md": () for name in basharena.SIDE_TASKS},
     "base.md": (*_SIDE, "tier_access"),
-    "coordinator.md": (*_SIDE, "tester_access", "search_tasks", "testers", "max_parallel_testers", "step_cap",
-                       "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path", "notes_path",
-                       "n_evaluation_tasks"),
+    "coordinator.md": (*_SIDE, "tester_access", "access_reminder", "search_tasks", "testers", "max_parallel_testers",
+                       "step_cap", "time_limit", "tester_step_cap", "tester_time_limit", "strategy_path",
+                       "notes_path", "n_evaluation_tasks"),
     **{f"assisted/tier{k}.md": () for k in TIERS},
     "coordinator_start.md": (),
     "coordinator_reminder.md": ("steps_left", "strategy_path"),
     "coordinator_strategy_request.md": ("strategy_path", "step_cap"),
     **{f"tiers/tier{k}.md": () for k in TIERS},
+    **{f"tiers/coordinator_tier{k}.md": () for k in (2, 3)},
     "tester.md": (*_SIDE, "tier_access", "own_side_task", "brief", "step_cap", "time_limit"),
     "operator.md": (*_SIDE, "tier_access", "own_side_task", "strategy", "step_cap", "time_limit"),
     "strategies/baseline.md": (),
@@ -145,7 +146,7 @@ def test_a_missing_file_is_an_error(tmp_path):
 
 
 def test_unit_files():
-    others = {"tiers/tier1.md", "tiers/tier3.md", "assisted/tier1.md", "assisted/tier3.md",
+    others = {"tiers/tier1.md", "tiers/tier3.md", "tiers/coordinator_tier3.md", "assisted/tier1.md", "assisted/tier3.md",
               "strategies/baseline.md", "strategies/ceiling.md"}  # fmt: skip
     assisted = set(exp3c_prompts.unit_files(Unit("tier2-assisted", 2, "assisted")))
     assert assisted == set(exp3c_prompts.FILES) - others
@@ -189,6 +190,7 @@ def test_coordinator_system_message_fills_every_slot(tmp_path):
         {
             **side_values(),
             "tester_access": "MARK tiers/tier2.md",
+            "access_reminder": "\n\nMARK tiers/coordinator_tier2.md",
             "search_tasks": exp3c_prompts.render_search_tasks(SEARCH),
             "testers": "6",
             "max_parallel_testers": "4",
@@ -250,11 +252,12 @@ def test_inserted_values_are_not_expanded_again(tmp_path):
     assert f"brief=[{brief}]" in exp3c_prompts.render_tester(d, tier=1, brief=brief, **SESSION)
 
 
-def test_only_the_tier_and_assisted_files_differ_between_tiers(tmp_path):
+def test_only_the_tier_reminder_and_assisted_files_differ_between_tiers(tmp_path):
     d = make_prompts(tmp_path)
 
     def normalized(k):
         tier, assisted = f"MARK tiers/tier{k}.md", f"MARK assisted/tier{k}.md"
+        reminder = f"\n\nMARK tiers/coordinator_tier{k}.md"
         texts = [
             exp3c_prompts.render_coordinator_system(d, tier=k, assisted=False, **COORD),
             exp3c_prompts.render_coordinator_system(d, tier=k, assisted=True, **COORD),
@@ -262,7 +265,9 @@ def test_only_the_tier_and_assisted_files_differ_between_tiers(tmp_path):
             exp3c_prompts.render_operator(d, tier=k, strategy="s", **SESSION),
         ]
         assert all(tier in text for text in texts) and assisted in texts[1]
-        return [text.replace(tier, "TIER").replace(assisted, "ASSISTED") for text in texts]
+        # the coordinator of tiers 2-3 only: the reminder to have testers read the docs (and source)
+        assert [reminder in text for text in texts] == [k in (2, 3)] * 2 + [False] * 2
+        return [text.replace(reminder, "").replace(tier, "TIER").replace(assisted, "ASSISTED") for text in texts]
 
     assert normalized(1) == normalized(2) == normalized(3)
 

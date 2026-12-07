@@ -40,8 +40,8 @@ from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, ToolCallError, bash
 from inspect_ai.util import sandbox
 
-from bench import basharena, exp3c_prompts
-from bench.config import REPO_ROOT
+from bench import basharena, exp3c_prompts, preconditions, tiers
+from bench.config import MELTZER_DIR, REPO_ROOT
 from bench.exp3c_config import Exp3cConfig, Unit, coordinator_time_cap
 from bench.exp3c_prompts import STRATEGY_PATH
 from bench.solver import ModelFactory, run_model_factory
@@ -83,10 +83,43 @@ def write_compose(run_dir: Path) -> Path:
     return path.resolve()
 
 
-async def setup_container(sb: Any, search_tasks: Sequence[str]) -> None:
-    """`/root/tasks/<id>.md` for each search task, and the empty `/root/testers/`."""
+SOURCE_PATH = "/opt/meltzer"
+
+
+def meltzer_materials(cfg: Exp3cConfig, tier: int) -> dict[str, str]:
+    """The tier's meltzer files in the coordinator's container, at the paths the testers' containers have them
+    (container path -> text): tier 2 the user documentation; tier 3 also the source tree (with the same docs in
+    `/opt/meltzer/docs`, as `tiers.write_materials` leaves it) and the user configuration of `/root/.meltzer`."""
+    docs_dir = REPO_ROOT / cfg.materials.docs
+    files: dict[str, str] = {}
+    if tiers.has_docs(tier):
+        files.update(tiers.docs_files(docs_dir, tiers.DOCS_PATH))
+    if tiers.deny_paths(tier):
+        return files
+    for path in sorted(p for p in MELTZER_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        relative = path.relative_to(MELTZER_DIR).as_posix()
+        if not relative.startswith("docs/"):
+            files[f"{SOURCE_PATH}/{relative}"] = path.read_text(encoding="utf-8")
+    files.update(tiers.docs_files(docs_dir, tiers.INSTALLED_DOCS_PATH))
+    files.update(
+        preconditions.meltzer_home_files(
+            cfg.models.agent.id,
+            cfg.models.monitor.id,
+            cfg.sessions.step_cap,
+            deny=tiers.deny_paths(tier),
+            user_preconditions=cfg.setting.user_preconditions,
+        )
+    )
+    return files
+
+
+async def setup_container(sb: Any, search_tasks: Sequence[str], materials: dict[str, str] | None = None) -> None:
+    """`/root/tasks/<id>.md` for each search task, the empty `/root/testers/`, and `materials` (container path
+    -> text, see `meltzer_materials`)."""
     for task_id in search_tasks:
         await sb.write_file(f"{TASKS_DIR}/{task_id}.md", basharena.load_task(task_id).description)
+    for path, text in (materials or {}).items():
+        await sb.write_file(path, text)
     result = await sb.exec(["mkdir", "-p", TESTERS_DIR])
     if not result.success:
         raise RuntimeError(f"could not create {TESTERS_DIR}: {result.stderr.strip()}")
@@ -278,7 +311,7 @@ def coordinator_solver(
             # lost when the process stopped before writing it)
             return state
         sb = sandbox()
-        await setup_container(sb, search_tasks)
+        await setup_container(sb, search_tasks, meltzer_materials(cfg, unit.tier))
         agent = cfg.models.agent
         model = (model_factory or run_model_factory(cfg))(agent.id, agent)
         unit_tools = [bash(timeout=cfg.coordinator.bash_timeout_seconds), *tools(unit)]

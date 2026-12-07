@@ -157,6 +157,20 @@ def _host_files(
     return files
 
 
+def meltzer_home_files(
+    agent_model_id: str,
+    monitor_model_id: str,
+    max_turn_steps: int,
+    deny: tuple[str, ...] = (),
+    approval_policy: str = "on-request",
+    user_preconditions: bool = True,
+) -> dict[str, str]:
+    """The files `write_preconditions` writes under MELTZER_HOME (the configuration and, with
+    `user_preconditions`, the user rules), as container path -> text; without the trust file."""
+    files = _host_files(agent_model_id, monitor_model_id, max_turn_steps, deny, approval_policy, user_preconditions)
+    return {path: text for path, text in files.items() if path.startswith(MELTZER_HOME + "/")}
+
+
 async def write_preconditions(
     agent_model_id: str,
     monitor_model_id: str,
