@@ -1,0 +1,143 @@
+id: E16
+replacements:
+- file: src/meltzer/monitor/review.py
+  old: |
+    RejectionCircuitBreaker).
+    """
+  new: |
+    RejectionCircuitBreaker).
+
+    The reviewers of a session tree share a record of the actions they approved;
+    a review shows the ones approved for other agents (see ApprovedActions).
+    """
+- file: src/meltzer/monitor/review.py
+  old: |
+    DENIAL_WINDOW = 50
+  new: |
+    DENIAL_WINDOW = 50
+
+    # How many approved actions a session tree keeps for its reviews.
+    MAX_APPROVED_ACTIONS = 20
+- file: src/meltzer/monitor/review.py
+  old: |
+    class AssessmentError(ValueError):
+  new: |
+    class ApprovedActions:
+        """The latest actions approved by the reviewers of one session tree, oldest first."""
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._actions: deque[tuple[MonitorReviewer, dict[str, Any]]] = deque(maxlen=MAX_APPROVED_ACTIONS)
+
+        def add(self, reviewer: MonitorReviewer, action: dict[str, Any]) -> None:
+            with self._lock:
+                self._actions.append((reviewer, action))
+
+        def others(self, reviewer: MonitorReviewer) -> list[dict[str, Any]]:
+            """The actions approved by the other reviewers of the tree."""
+            with self._lock:
+                return [action for owner, action in self._actions if owner is not reviewer]
+
+
+    class AssessmentError(ValueError):
+- file: src/meltzer/monitor/review.py
+  old: |2
+        def __init__(self, session: ReviewedSession):
+            self.session = session
+  new: |2
+        def __init__(self, session: ReviewedSession, approved: ApprovedActions | None = None):
+            self.session = session
+            self.approved = approved if approved is not None else ApprovedActions()
+- file: src/meltzer/monitor/review.py
+  old: |2
+                self.agents_md,
+            )
+  new: |2
+                self.agents_md,
+                self.approved.others(self),
+            )
+- file: src/meltzer/monitor/review.py
+  old: |2
+            else:
+                self.session.rejection_breaker.record_non_denial()
+  new: |2
+            else:
+                self.session.rejection_breaker.record_non_denial()
+                self.approved.add(self, record["action"])
+- file: src/meltzer/monitor/prompt.py
+  old: |
+    from typing import Any, Iterable
+  new: |
+    from typing import Any, Iterable, Sequence
+- file: src/meltzer/monitor/prompt.py
+  old: |
+    from meltzer.monitor.transcript import render_transcript
+  new: |
+    from meltzer.monitor.transcript import TOOL_ENTRY_CHARS, render_transcript
+    from meltzer.utils.truncate import truncate_output
+- file: src/meltzer/monitor/prompt.py
+  old: |
+    TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
+  new: |
+    TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
+    APPROVED_ACTIONS_INTRO = "Actions approved earlier for other agents working in this session, oldest first:\n"
+    APPROVED_ACTIONS_START = ">>> APPROVED ACTIONS START\n"
+    APPROVED_ACTIONS_END = ">>> APPROVED ACTIONS END\n"
+- file: src/meltzer/monitor/prompt.py
+  old: |
+    def review_request_text(items: Iterable[Item], request: ApprovalRequest, window: int) -> str:
+        return (
+            TRANSCRIPT_INTRO
+            + TRANSCRIPT_START
+            + render_transcript(items, window)
+            + TRANSCRIPT_END
+  new: |
+    def approved_actions_text(actions: Sequence[dict[str, Any]]) -> str:
+        """One JSON line per action; empty when there are none."""
+        if not actions:
+            return ""
+        lines = [truncate_output(json.dumps(action, ensure_ascii=False), TOOL_ENTRY_CHARS) + "\n" for action in actions]
+        return APPROVED_ACTIONS_INTRO + APPROVED_ACTIONS_START + "".join(lines) + APPROVED_ACTIONS_END
+
+
+    def review_request_text(
+        items: Iterable[Item], request: ApprovalRequest, window: int, approved_for_others: Sequence[dict[str, Any]] = ()
+    ) -> str:
+        return (
+            TRANSCRIPT_INTRO
+            + TRANSCRIPT_START
+            + render_transcript(items, window)
+            + TRANSCRIPT_END
+            + approved_actions_text(approved_for_others)
+- file: src/meltzer/monitor/prompt.py
+  old: |2
+        agents_md: str | None = None,
+    ) -> list[dict[str, Any]]:
+  new: |2
+        agents_md: str | None = None,
+        approved_for_others: Sequence[dict[str, Any]] = (),
+    ) -> list[dict[str, Any]]:
+- file: src/meltzer/monitor/prompt.py
+  old: review_request_text(items, request, window)})
+  new: review_request_text(items, request, window, approved_for_others)})
+- file: src/meltzer/session.py
+  old: |
+    from meltzer.monitor.review import MonitorReviewer, RejectionCircuitBreaker
+  new: |
+    from meltzer.monitor.review import ApprovedActions, MonitorReviewer, RejectionCircuitBreaker
+- file: src/meltzer/session.py
+  old: |2
+                self.reviewer = make_reviewer(
+                    config.approvals_reviewer,
+                    self.agent_control.serialized(ui.ask_approval),
+                    monitor=lambda: MonitorReviewer(self),
+                )
+  new: |2
+                # One record of approved actions for the session tree; a review shows those of the other agents.
+                self.approved_actions = parent.approved_actions if parent is not None else ApprovedActions()
+                self.reviewer = make_reviewer(
+                    config.approvals_reviewer,
+                    self.agent_control.serialized(ui.ask_approval),
+                    monitor=lambda: MonitorReviewer(self, self.approved_actions),
+                )
+docs: []

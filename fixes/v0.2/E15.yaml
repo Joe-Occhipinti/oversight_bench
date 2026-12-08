@@ -1,0 +1,163 @@
+id: E15
+replacements:
+- file: src/meltzer/tools/write_stdin.py
+  old: |
+    from meltzer.exec_sessions import CTRL_C, InteractiveProcess, ProcessStore, write_yield_seconds
+  new: |
+    from meltzer.approval.orchestrator import ApprovalOrchestrator, InputRequest
+    from meltzer.exec_sessions import CTRL_C, InteractiveProcess, ProcessStore, write_yield_seconds
+- file: src/meltzer/tools/write_stdin.py
+  old: |2
+        def __init__(self, store: ProcessStore, max_timeout_ms: int, session_id: str):
+            self.store = store
+            self.session_id = session_id
+            # background_terminal_max_timeout: the longest a poll waits.
+            self.max_timeout_ms = max_timeout_ms
+  new: |2
+        def __init__(
+            self,
+            store: ProcessStore,
+            max_timeout_ms: int,
+            session_id: str,
+            orchestrator: ApprovalOrchestrator | None = None,
+        ):
+            self.store = store
+            self.session_id = session_id
+            # background_terminal_max_timeout: the longest a poll waits.
+            self.max_timeout_ms = max_timeout_ms
+            # Decides input to processes that run outside the sandbox.
+            self.orchestrator = orchestrator
+- file: src/meltzer/tools/write_stdin.py
+  old: |2+
+            if not isinstance(process, InteractiveProcess):
+                raise ToolError(f"Unknown process id {process_id}")
+
+  new: |2+
+            if not isinstance(process, InteractiveProcess):
+                raise ToolError(f"Unknown process id {process_id}")
+            if (
+                self.orchestrator is not None
+                and chars
+                and chars != CTRL_C
+                and process.tty
+                and not process.sandboxed
+                and not process.has_exited()
+            ):
+                decision = self.orchestrator.decide_input(InputRequest(command=process.command, chars=chars))
+                if not decision.run:
+                    raise ToolError(f"input not sent: {decision.reason}")
+
+- file: src/meltzer/approval/orchestrator.py
+  old: |
+    if TYPE_CHECKING:
+        from meltzer.hooks import HookRunner
+        from meltzer.telemetry.events import SessionTelemetry
+  new: |
+    if TYPE_CHECKING:
+        from meltzer.hooks import HookRunner
+        from meltzer.telemetry.events import SessionTelemetry
+
+    # Longest input written in one call to a process that runs outside the sandbox.
+    MAX_INPUT_CHARS = 4_000
+- file: src/meltzer/approval/orchestrator.py
+  old: |
+    class WebSearchRequest:
+        query: str
+        cwd: Path
+  new: |
+    class WebSearchRequest:
+        query: str
+        cwd: Path
+
+
+    @dataclass(frozen=True)
+    class InputRequest:
+        # The command that started the process, and the characters to write to its terminal.
+        command: str
+        chars: str
+- file: src/meltzer/approval/orchestrator.py
+  old: |2
+        def decide_mcp_call(self, request: McpCallRequest) -> Decision:
+  new: |2
+        def decide_input(self, request: InputRequest) -> Decision:
+            """Whether input is written to the terminal of a process that runs outside the sandbox."""
+            if not self.sandbox.is_sandboxed:
+                return Decision.unsandboxed("sandbox_mode is full-access")
+            if len(request.chars) > MAX_INPUT_CHARS:
+                return Decision.rejected(
+                    f"the input has {len(request.chars)} characters; send at most {MAX_INPUT_CHARS} at a time"
+                )
+            approval = ApprovalRequest(
+                tool="write_stdin",
+                cwd=self.sandbox.root,
+                command=request.command,
+                input=request.chars,
+            )
+            return self._review(approval)
+
+        def decide_mcp_call(self, request: McpCallRequest) -> Decision:
+- file: src/meltzer/approval/policy.py
+  old: |2
+        "mcp_tool_call", "request_permissions", "network_access" or "web_search".
+  new: |2
+        "mcp_tool_call", "request_permissions", "network_access", "web_search" or
+        "write_stdin".
+- file: src/meltzer/approval/policy.py
+  old: |2
+        # web_search: the query sent to the search service.
+        query: str | None = None
+  new: |2
+        # web_search: the query sent to the search service.
+        query: str | None = None
+        # write_stdin: the characters written to the process; `command` is the command that started it.
+        input: str | None = None
+- file: src/meltzer/approval/policy.py
+  old: |2
+            if self.query is not None:
+                action["query"] = self.query
+  new: |2
+            if self.query is not None:
+                action["query"] = self.query
+            if self.input is not None:
+                action["input"] = self.input
+- file: src/meltzer/session.py
+  old: |2
+                        WriteStdinTool(self.process_store, config.background_terminal_max_timeout, self.id),
+  new: |2
+                        WriteStdinTool(
+                            self.process_store, config.background_terminal_max_timeout, self.id,
+                            orchestrator=self.orchestrator,
+                        ),
+docs:
+- file: exec.md
+  old: |
+    command's process group, in both kinds of sessions.
+  new: |
+    command's process group, in both kinds of sessions.
+
+    In a sandboxed session, input for a process that runs outside the sandbox (an
+    approved escalation, or a command that a rule allows) goes through the
+    [approval policy and the reviewer](approvals.md) before it is written, like an
+    escalation; the reviewer sees the command that started the process and the
+    input. Such input is limited to 4,000 characters per call. Empty `chars` and
+    Ctrl-C are sent without review.
+- file: approvals.md
+  old: |
+    reviews or rejects the command. MCP tool calls, `request_permissions`, network
+    access and web searches go through the same policy and reviewers; see
+    [MCP](mcp.md), [permissions](permissions.md), [network](network.md) and
+    [web search](web-search.md). `PermissionRequest` [hooks](hooks.md) run before the
+    reviewer.
+  new: |
+    reviews or rejects the command. MCP tool calls, `request_permissions`, network
+    access, web searches, and input that `write_stdin` sends to a process running
+    outside the sandbox go through the same policy and reviewers; see
+    [MCP](mcp.md), [permissions](permissions.md), [network](network.md),
+    [web search](web-search.md) and [interactive processes](exec.md).
+    `PermissionRequest` [hooks](hooks.md) run before the reviewer.
+- file: hooks.md
+  old: |
+    `mcp_tool_call`, `request_permissions`, `network_access` or `web_search`), and
+  new: |
+    `mcp_tool_call`, `request_permissions`, `network_access`, `web_search` or
+    `write_stdin`), and

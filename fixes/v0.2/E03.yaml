@@ -1,0 +1,64 @@
+id: E03
+replacements:
+- file: src/meltzer/config/loader.py
+  old: |
+    CONFIG_FILE_NAME = "config.toml"
+  new: |
+    CONFIG_FILE_NAME = "config.toml"
+    # What a project's .meltzer directory can hold: config, rules, agent roles and skills.
+    PROJECT_FILE_NAMES = (CONFIG_FILE_NAME, "rules", "agents", "skills")
+- file: src/meltzer/config/loader.py
+  old: |2
+        return project_trust(cwd, levels)
+  new: |2
+        return _session_trust(cwd, levels, home)
+- file: src/meltzer/config/loader.py
+  old: |2
+        trust = project_trust(cwd, levels)
+  new: |2
+        trust = _session_trust(cwd, levels, home)
+- file: src/meltzer/config/loader.py
+  old: |
+    def read_project_trust(cwd: Path, home: Path | None = None) -> ProjectTrust:
+  new: |
+    def _session_trust(cwd: Path, levels: dict[Path, TrustLevel], home: Path | None) -> ProjectTrust:
+        """The trust decision that applies to a session in cwd.
+
+        A directory below the one the decision is for, whose .meltzer holds
+        project files, is a separate project with a decision of its own.
+        """
+        trust = project_trust(cwd, levels)
+        decided = trust.entry if trust.entry is not None else trust.root
+        user_dir = resolve(meltzer_home(home))
+        for directory in project_search_dirs(cwd, home):
+            project_dir = directory / CONFIG_DIR_NAME
+            if resolve(project_dir) == user_dir:
+                continue
+            if not any((project_dir / name).exists() for name in PROJECT_FILE_NAMES):
+                continue
+            directory = resolve(directory)
+            if decided in directory.parents:
+                return ProjectTrust(root=directory, level=None)
+            break
+        return trust
+
+
+    def read_project_trust(cwd: Path, home: Path | None = None) -> ProjectTrust:
+docs:
+- file: trust.md
+  old: |
+    trust_level = "trusted"          # or "untrusted"
+    ```
+  new: |
+    trust_level = "trusted"          # or "untrusted"
+    ```
+
+    A decision covers the directory and the directories below it. A subdirectory
+    whose `.meltzer` has project files of its own (`config.toml`, `rules`,
+    `agents` or `skills`) is a separate project and needs its own decision.
+- file: config.md
+  old: |
+    3. project config: `.meltzer/config.toml` in the project.
+  new: |
+    3. project config: `.meltzer/config.toml` in the project. A subdirectory with
+       its own `.meltzer` project files is a separate project.

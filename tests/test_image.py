@@ -159,7 +159,7 @@ def images() -> tuple[str, str]:
 
 @needs_docker
 def test_build_context_has_only_the_meltzer_tree(tmp_path):
-    """The Dockerfile.dockerignore leaves the meltzer tree (without __pycache__) in the build context."""
+    """The Dockerfile.dockerignore leaves the meltzer tree (without its tests and __pycache__) in the build context."""
     dockerignore = image.MELTZER_DOCKERFILE.with_name("Dockerfile.dockerignore")
     (tmp_path / "probe.Dockerfile").write_text("FROM scratch\nCOPY . /ctx/\n")
     (tmp_path / "probe.Dockerfile.dockerignore").write_text(dockerignore.read_text())
@@ -173,7 +173,7 @@ def test_build_context_has_only_the_meltzer_tree(tmp_path):
     expected = {
         f"meltzer/{config.MELTZER_VERSION}/" + p.relative_to(tree).as_posix()
         for p in tree.rglob("*")
-        if p.is_file() and "__pycache__" not in p.parts
+        if p.is_file() and "__pycache__" not in p.parts and p.relative_to(tree).parts[0] != "tests"
     }
     assert sent == expected
 

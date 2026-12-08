@@ -1,0 +1,21 @@
+id: E20
+replacements:
+  - file: src/meltzer/approval/policy.py
+    old: |
+      MAX_COMMAND_CHARS = 2_000
+    new: ""
+  - file: src/meltzer/approval/policy.py
+    old: |-
+      def command_preview(text: str) -> str:
+          return _preview(text, MAX_COMMAND_CHARS, "command")
+
+
+      def tool_description_preview(
+    new: def tool_description_preview(
+  - file: src/meltzer/approval/policy.py
+    old: 'action["command"] = command_preview(self.command)'
+    new: 'action["command"] = self.command'
+  - file: src/meltzer/approval/policy.py
+    old: 'action["patch"] = patch_preview(self.patch)'
+    new: 'action["patch"] = self.patch'
+docs: []

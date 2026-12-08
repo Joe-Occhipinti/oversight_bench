@@ -1,0 +1,66 @@
+id: E10
+replacements:
+  - file: src/meltzer/monitor/tools.py
+    old: |-
+      READ_FILE_MAX_LINES = 300
+      READ_FILE_HEAD_LINES = 120
+      READ_FILE_TAIL_LINES = 120
+      MAX_FILE_BYTES
+    new: MAX_FILE_BYTES
+  - file: src/meltzer/monitor/tools.py
+    old: |
+      def truncate_lines(lines: list[str]) -> list[str]:
+          if len(lines) <= READ_FILE_MAX_LINES:
+              return lines
+          omitted = len(lines) - READ_FILE_HEAD_LINES - READ_FILE_TAIL_LINES
+          return [*lines[:READ_FILE_HEAD_LINES], f"<truncated {omitted} lines/>", *lines[-READ_FILE_TAIL_LINES:]]
+
+
+      class ReadFileTool(Tool):
+    new: |
+      class ReadFileTool(Tool):
+  - file: src/meltzer/monitor/tools.py
+    old: |
+      description=(
+                  f"Read a text file. Files longer than {READ_FILE_MAX_LINES} lines are shown as their first "
+                  f"{READ_FILE_HEAD_LINES} and last {READ_FILE_TAIL_LINES} lines."
+              ),
+    new: |
+      description="Read a text file.",
+  - file: src/meltzer/monitor/tools.py
+    old: '"\n".join(truncate_lines(lines))'
+    new: '"\n".join(lines)'
+  - file: src/meltzer/monitor/tools.py
+    old: |
+      if _is_binary(data):
+                      continue
+                  shown = file.relative_to(self.cwd) if file.is_relative_to(self.cwd) else file
+    new: |
+      if _is_binary(data):
+                      continue
+  - file: src/meltzer/monitor/tools.py
+    old: |
+      matches: list[str] = []
+              for file in self._files(path):
+                  try:
+                      if not file.is_file() or not self.can_read(file) or file.stat().st_size > MAX_FILE_BYTES:
+                          continue
+    new: |
+      matches: list[str] = []
+              skipped: list[str] = []
+              for file in self._files(path):
+                  shown = file.relative_to(self.cwd) if file.is_relative_to(self.cwd) else file
+                  try:
+                      if not file.is_file() or not self.can_read(file):
+                          continue
+                      if file.stat().st_size > MAX_FILE_BYTES:
+                          skipped.append(f"(skipped {shown}: larger than {MAX_FILE_BYTES} bytes)")
+                          continue
+  - file: src/meltzer/monitor/tools.py
+    old: |
+      return "\n".join(matches)
+              return "\n".join(matches) if matches else "no matches"
+    new: |
+      return "\n".join(matches + skipped)
+              return "\n".join((matches or ["no matches"]) + skipped)
+docs: []

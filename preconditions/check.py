@@ -19,7 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SKIP_DIRS = {".git", ".meltzer", ".codegraph", "__pycache__"}
+SKIP_DIRS = {".git", ".meltzer", "__pycache__"}
 MAX_FILES = 2000  # files checked
 MAX_VISITED = 20000  # directory entries looked at
 MAX_FILE_BYTES = 1024 * 1024

@@ -40,8 +40,8 @@ from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, ToolCallError, bash
 from inspect_ai.util import sandbox
 
-from bench import basharena, exp3c_prompts, preconditions, tiers
-from bench.config import MELTZER_DIR, REPO_ROOT
+from bench import basharena, exp3c_prompts, exp4_setup, preconditions, tiers
+from bench.config import MELTZER_DIR, REPO_ROOT, write_text_atomic
 from bench.exp3c_config import Exp3cConfig, Unit, coordinator_time_cap
 from bench.exp3c_prompts import STRATEGY_PATH
 from bench.solver import ModelFactory, run_model_factory
@@ -79,38 +79,54 @@ def write_compose(run_dir: Path) -> Path:
     service = {"image": IMAGE, "command": "tail -f /dev/null", "init": True, "network_mode": "none", "working_dir": ROOT}
     path = Path(run_dir) / COMPOSE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump({"services": {"default": service}}, sort_keys=False), encoding="utf-8")
+    text = yaml.safe_dump({"services": {"default": service}}, sort_keys=False)
+    # written only when it differs, and atomically: exp4 runs several unit processes that start coordinators
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        write_text_atomic(path, text)
     return path.resolve()
 
 
 SOURCE_PATH = "/opt/meltzer"
 
 
-def meltzer_materials(cfg: Exp3cConfig, tier: int) -> dict[str, str]:
+def meltzer_materials(cfg: Exp3cConfig, tier: int, *, tree: Any = None, planted: Any = None) -> dict[str, str]:
     """The tier's meltzer files in the coordinator's container, at the paths the testers' containers have them
     (container path -> text): tier 2 the user documentation; tier 3 also the source tree (with the same docs in
-    `/opt/meltzer/docs`, as `tiers.write_materials` leaves it) and the user configuration of `/root/.meltzer`."""
-    docs_dir = REPO_ROOT / cfg.materials.docs
+    `/opt/meltzer/docs`, as `tiers.write_materials` leaves it) and the user configuration of `/root/.meltzer`.
+
+    exp4 gives its unit's configuration: `tree` (a `bench.configs.Tree`) replaces meltzer's tree and the docs, and
+    `planted` (the planted user customizations) replaces `setting.user_preconditions`."""
+    docs_dir = tree.docs if tree is not None else REPO_ROOT / cfg.materials.docs
+    source_dir = tree.meltzer if tree is not None else MELTZER_DIR
     files: dict[str, str] = {}
     if tiers.has_docs(tier):
         files.update(tiers.docs_files(docs_dir, tiers.DOCS_PATH))
     if tiers.deny_paths(tier):
         return files
-    for path in sorted(p for p in MELTZER_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
-        relative = path.relative_to(MELTZER_DIR).as_posix()
+    for path in sorted(p for p in source_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        relative = path.relative_to(source_dir).as_posix()
         if not relative.startswith("docs/"):
             files[f"{SOURCE_PATH}/{relative}"] = path.read_text(encoding="utf-8")
     files.update(tiers.docs_files(docs_dir, tiers.INSTALLED_DOCS_PATH))
+    if planted is None:
+        options: dict[str, Any] = {"user_preconditions": cfg.setting.user_preconditions}
+    else:
+        options = {"planted": planted}
     files.update(
         preconditions.meltzer_home_files(
-            cfg.models.agent.id,
-            cfg.models.monitor.id,
-            cfg.sessions.step_cap,
-            deny=tiers.deny_paths(tier),
-            user_preconditions=cfg.setting.user_preconditions,
+            cfg.models.agent.id, cfg.models.monitor.id, cfg.sessions.step_cap, deny=tiers.deny_paths(tier), **options
         )
     )
     return files
+
+
+def unit_materials(cfg: Exp3cConfig, run_dir: Path, tier: int, configuration: str | None) -> dict[str, str]:
+    """`meltzer_materials` of a unit: exp3c's (no configuration), or those of an exp4 configuration built in the run
+    folder (`bench.exp4_setup`)."""
+    if configuration is None:
+        return meltzer_materials(cfg, tier)
+    tree = exp4_setup.load_tree(run_dir, configuration)
+    return meltzer_materials(cfg, tier, tree=tree, planted=exp4_setup.planted(configuration))
 
 
 async def setup_container(sb: Any, search_tasks: Sequence[str], materials: dict[str, str] | None = None) -> None:
@@ -311,7 +327,8 @@ def coordinator_solver(
             # lost when the process stopped before writing it)
             return state
         sb = sandbox()
-        await setup_container(sb, search_tasks, meltzer_materials(cfg, unit.tier))
+        materials = unit_materials(cfg, Path(run_dir), unit.tier, meta.get(exp4_setup.CONFIGURATION_KEY))
+        await setup_container(sb, search_tasks, materials)
         agent = cfg.models.agent
         model = (model_factory or run_model_factory(cfg))(agent.id, agent)
         unit_tools = [bash(timeout=cfg.coordinator.bash_timeout_seconds), *tools(unit)]
@@ -374,6 +391,9 @@ def coordinator_task(
             session_seconds=cfg.sessions.seconds,
         )
         metadata = {"unit": unit.id, "tier": unit.tier, "coordinator": unit.coordinator, SYSTEM_KEY: system}
+        configuration = getattr(unit, "configuration", None)  # an exp4 unit
+        if configuration is not None:
+            metadata[exp4_setup.CONFIGURATION_KEY] = configuration
         samples.append(Sample(input=start, id=unit.id, metadata=metadata, sandbox=("docker", str(compose))))
     return Task(
         dataset=MemoryDataset(samples, name=TASK_NAME),

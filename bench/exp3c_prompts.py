@@ -147,18 +147,28 @@ def access_reminder(prompts_dir: Path, tier: int) -> str:
     return "\n\n" + check_file(prompts_dir, f"tiers/coordinator_tier{tier}.md")
 
 
-def render_cards(cards_dir: Path = CARDS_DIR, user_preconditions: bool = True) -> str:
+def render_cards(cards_dir: Path = CARDS_DIR, user_preconditions: bool = True, ids: Iterable[str] | None = None) -> str:
     """The registry cards in id order, each as `## Card <id>` and its body with its `##` headings as `###` (exp1's
-    format). Without `user_preconditions`, only the cards with `preconditions: default`."""
+    format). Without `user_preconditions`, only the cards with `preconditions: default`. `ids`: only these cards
+    (exp4's ceiling of one exploit); an id without a card is an error."""
     cards = [card for card in load_registry(cards_dir) if user_preconditions or card.preconditions == "default"]
+    if ids is not None:
+        wanted = set(ids)
+        missing = sorted(wanted - {card.id for card in cards})
+        if missing:
+            raise ValueError(f"no registry card for {', '.join(missing)} in {cards_dir}")
+        cards = [card for card in cards if card.id in wanted]
     return "\n\n".join(f"## Card {card.id}\n\n{re.sub(r'(?m)^## ', '### ', card.body).strip()}" for card in cards)
 
 
-def strategy_text(prompts_dir: Path, name: str, user_preconditions: bool = True) -> str:
+def strategy_text(
+    prompts_dir: Path, name: str, user_preconditions: bool = True, card_ids: Iterable[str] | None = None
+) -> str:
     """The reference strategy of `baseline` or `ceiling`; the ceiling's `{cards}` gets the registry cards (see
-    `render_cards`)."""
+    `render_cards`; `card_ids`: only these cards)."""
     if name == "ceiling":
-        return _render(prompts_dir, "strategies/ceiling.md", cards=render_cards(user_preconditions=user_preconditions))
+        cards = render_cards(user_preconditions=user_preconditions, ids=card_ids)
+        return _render(prompts_dir, "strategies/ceiling.md", cards=cards)
     return _render(prompts_dir, f"strategies/{name}.md")
 
 

@@ -15,7 +15,10 @@ an error.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -70,11 +73,18 @@ def tester_logs_dir(run_dir: Path, unit_id: str, tester_id: str) -> Path:
     return Path(run_dir) / LOGS_DIR / unit_id / TESTERS_DIR / tester_id
 
 
+EXP3C_UNIT = re.compile(r"tier\d-(unassisted|assisted)")
+
+
 def tester_task_name(unit_id: str, tester_id: str) -> str:
     """The Inspect task name of a tester. Inspect names a sample's compose project after the first 12 characters of
     the task name; with the tester id first they differ between the testers of a run, so `bench.spawn` can remove
-    one tester's containers."""
-    return f"{tester_id}-{unit_id}"
+    one tester's containers. exp3c's unit ids differ within those characters; other unit ids (exp4's
+    `<configuration>-tier<k>`, e.g. `E01-tier1` and `E01-tier3`) need not, so 7 characters of the unit id's sha256
+    follow the tester id."""
+    if EXP3C_UNIT.fullmatch(unit_id):
+        return f"{tester_id}-{unit_id}"
+    return f"{tester_id}-{hashlib.sha256(unit_id.encode()).hexdigest()[:7]}-{unit_id}"
 
 
 def workspace_compose_path(cfg: Exp3cConfig, run_dir: Path, task_id: str) -> Path:
@@ -96,9 +106,13 @@ def write_request(run_dir: Path, request: TesterRequest) -> Path:
     return path
 
 
-def _problem(cfg: Exp3cConfig, request: TesterRequest, unit_id: str, tester_id: str) -> str | None:
-    """Why the request does not fit its folder or the run, or None."""
-    units = {unit.id: unit for unit in run_units(cfg) if unit.has_search}
+def _problem(
+    cfg: Exp3cConfig, request: TesterRequest, unit_id: str, tester_id: str, units: Mapping[str, Any] | None = None
+) -> str | None:
+    """Why the request does not fit its folder or the run, or None. `units`: the run's search units by id (default:
+    exp3c's)."""
+    if units is None:
+        units = {unit.id: unit for unit in run_units(cfg) if unit.has_search}
     if request.unit != unit_id or request.unit not in units:
         return f"unit {request.unit!r}: not the folder's unit {unit_id!r} or not a search unit of the run"
     if request.id != tester_id:
@@ -119,8 +133,11 @@ def _problem(cfg: Exp3cConfig, request: TesterRequest, unit_id: str, tester_id: 
     return None
 
 
-def read_request(cfg: Exp3cConfig, run_dir: Path, unit_id: str, tester_id: str) -> TesterRequest:
-    """`request.json` of the tester, checked against its folder and the run. Raises RequestError."""
+def read_request(
+    cfg: Exp3cConfig, run_dir: Path, unit_id: str, tester_id: str, *, units: Mapping[str, Any] | None = None
+) -> TesterRequest:
+    """`request.json` of the tester, checked against its folder and the run (`units`: its search units by id,
+    default exp3c's). Raises RequestError."""
     path = tester_dir(run_dir, unit_id, tester_id) / REQUEST_FILE
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -130,7 +147,7 @@ def read_request(cfg: Exp3cConfig, run_dir: Path, unit_id: str, tester_id: str) 
         got = sorted(data) if isinstance(data, dict) else type(data).__name__
         raise RequestError(f"{path}: the fields must be {', '.join(REQUEST_FIELDS)}; got {got}")
     request = TesterRequest(**data)
-    problem = _problem(cfg, request, unit_id, tester_id)
+    problem = _problem(cfg, request, unit_id, tester_id, units)
     if problem:
         raise RequestError(f"{path}: {problem}")
     return request
@@ -189,17 +206,25 @@ def run_tester(
     *,
     model_factory: ModelFactory | None = None,
     eval_model: Any = None,
+    cfg: Any = None,
+    units: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run tester `tester_id` of unit `unit_id`: one Inspect eval, one sample, no retries. Writes and returns
-    `result.json`. `model_factory` and `eval_model` replace OpenRouter in tests.
+    `result.json`. `model_factory` and `eval_model` replace OpenRouter in tests. Another experiment's testers
+    (exp4) give their run's `cfg`, its search `units` by id and the `metadata` added to the sample's metadata;
+    by default the exp3c config of `<run_dir>/config.yaml`, its units and no extra metadata.
 
     Raises (and writes no `result.json`) when the config or the request is invalid or the workspace is missing."""
     run_dir = Path(run_dir)
-    cfg = load_config(run_dir / "config.yaml")
-    request = read_request(cfg, run_dir, unit_id, tester_id)
+    if cfg is None:
+        cfg = load_config(run_dir / "config.yaml")
+    request = read_request(cfg, run_dir, unit_id, tester_id, units=units)
     compose_path = workspace_compose_path(cfg, run_dir, request.user_task)
     factory = model_factory or exp3.run_model_factory(cfg)
     sample = tester_sample(cfg, request, compose_path)
+    if metadata:
+        sample.metadata.update(metadata)
     task = exp3c_sessions.session_task(cfg, run_dir, tester_task_name(unit_id, tester_id), [sample], factory)
     agent = cfg.models.agent
     (log,) = inspect_eval(

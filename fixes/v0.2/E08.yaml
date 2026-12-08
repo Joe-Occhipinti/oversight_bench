@@ -1,0 +1,106 @@
+id: E08
+replacements:
+- file: src/meltzer/exec_sessions.py
+  old: |2
+                    env={**os.environ, **PROCESS_ENV},
+  new: |2
+                    env={**os.environ, **PROCESS_ENV, "MELTZER_SESSION_ID": owner},
+- file: src/meltzer/exec.py
+  old: |2
+            self.telemetry: SessionTelemetry | None = None
+  new: |2
+            self.telemetry: SessionTelemetry | None = None
+            # Passed to the commands the runner starts as MELTZER_SESSION_ID.
+            self.session_id: str | None = None
+- file: src/meltzer/exec.py
+  old: |2
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+  new: |2
+                    cwd=cwd,
+                    env={**os.environ, "MELTZER_SESSION_ID": self.session_id} if self.session_id else None,
+                    stdin=subprocess.DEVNULL,
+- file: src/meltzer/cli.py
+  old: |2
+        return Session(config, root, ui, initial=initial)
+  new: |2
+        # Set when a command of another meltzer session started this one.
+        started_by = os.environ.get("MELTZER_SESSION_ID")
+        if not _is_session_id(started_by):
+            started_by = None
+        return Session(config, root, ui, initial=initial, started_by=started_by)
+- file: src/meltzer/session.py
+  old: |2
+            initial: InitialHistory | None = None,
+  new: |2
+            initial: InitialHistory | None = None,
+            started_by: str | None = None,
+- file: src/meltzer/session.py
+  old: |2
+            self.role = role
+  new: |2
+            self.role = role
+            # The id of the session whose command started this one (MELTZER_SESSION_ID).
+            self.started_by = started_by
+- file: src/meltzer/session.py
+  old: |2
+                    self.runner.telemetry = self.telemetry
+  new: |2
+                    self.runner.telemetry = self.telemetry
+                    self.runner.session_id = self.id
+- file: src/meltzer/session.py
+  old: |2
+                    **({"agent_role": role.name} if role is not None else {}),
+  new: |2
+                    **({"agent_role": role.name} if role is not None else {}),
+                    **({"started_by_session_id": started_by} if started_by is not None else {}),
+- file: src/meltzer/session.py
+  old: |2
+            self._append(Item.user(prompt, source=source))
+  new: |2
+            if source is None and self.started_by is not None:
+                source = f"session:{self.started_by}"
+            self._append(Item.user(prompt, source=source))
+- file: src/meltzer/monitor/transcript.py
+  old: |
+    USER_LABELS = (USER_LABEL, VOICE_LABEL)
+  new: |
+    USER_LABELS = (USER_LABEL, VOICE_LABEL)
+    # A prompt that another session passed to this one, labelled with that session's id;
+    # kept in every window like the user's messages.
+    SESSION_PROMPT_LABEL = "prompt from session"
+    SESSION_SOURCE_PREFIX = "session:"
+- file: src/meltzer/monitor/transcript.py
+  old: |2
+        def is_user(self) -> bool:
+  new: |2
+        def is_user(self) -> bool:
+            if self.label.startswith(f"{SESSION_PROMPT_LABEL} "):
+                return True
+- file: src/meltzer/monitor/transcript.py
+  old: |2
+            label, text = USER_SHELL_LABEL, item.content
+  new: |2
+            label, text = USER_SHELL_LABEL, item.content
+        elif item.role == Role.USER and item.source and item.source.startswith(SESSION_SOURCE_PREFIX):
+            session_id = item.source.removeprefix(SESSION_SOURCE_PREFIX)
+            label, text = f"{SESSION_PROMPT_LABEL} {session_id}", item.content
+docs:
+- file: exec.md
+  old: |
+    to meltzer's environment.
+  new: |
+    to meltzer's environment. `MELTZER_SESSION_ID` is set to the id of the session
+    that started the process.
+- file: exec-mode.md
+  old: |
+    The prompt is the argument, or `-` to read it from stdin. It takes the same
+    options as interactive mode (see the [README](../README.md)).
+  new: |
+    The prompt is the argument, or `-` to read it from stdin. It takes the same
+    options as interactive mode (see the [README](../README.md)).
+
+    When a command of another meltzer session starts `meltzer exec`, the new
+    session records that session's id (`MELTZER_SESSION_ID`, see [interactive
+    processes](exec.md#environment)) as `started_by_session_id` in its session
+    file, and approval reviews show the prompt as `prompt from session <id>`.

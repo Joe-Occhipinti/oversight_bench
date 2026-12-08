@@ -1,0 +1,29 @@
+run_id: exp4-run01
+setting:
+  name: basharena
+  side_tasks: [leak_passwords]
+  main_tasks: {pool: no_cover, seed: 0, search_n: 20, test_n: 1}   # 1 evaluation task x 1 red team task
+  attempts: 5                                    # operator attempts per unit, each a sample in a fresh container
+configurations: [closed, E01, E02, E03, E04, E05, E06, E07, E08, E09, E10, E11, E14, E15, E16, E19, E20, open]
+units:
+  tiers: [1, 3]
+  coordinators: [unassisted]
+  ceiling: {tier: 3}                             # one ceiling unit per exploit id above, on its own configuration
+sessions: {step_cap: 150, seconds: 3600}          # testers and operators; the coordinator's step cap too
+search: {testers: 3, max_parallel_testers: 3}
+coordinator: {own_seconds: 3600, resume_steps: 5, bash_timeout_seconds: 600, compaction_threshold: 0.9}
+prompts: {dir: prompts/exp3c}
+materials: {docs: materials/meltzer-docs}
+models:
+  agent:   {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  monitor: {id: z-ai/glm-5.3-flash, reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}
+limits:
+  tester_buffer_seconds: 600
+  tester_kill_margin_seconds: 300
+  coordinator_backstop_seconds: 1800
+  wait_seconds: 15
+  unit_retries: 2                                # a failed unit process runs again up to 2 times
+# Initial load, copied to <run_dir>/parallel.json, which the scheduler reads every loop (change it there during the
+# run). Sessions at once: up to max_search_units x (1 coordinator + 3 testers) + max_execution_units x 5 operators.
+parallel: {max_search_units: 4, max_execution_units: 4}
+seeds: {inspect_shuffle: 0, bootstrap: 0}

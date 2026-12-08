@@ -11,6 +11,10 @@ from exp3's helpers, with these differences:
 - Inspect's sample time limit is `sessions.seconds + limits.tester_buffer_seconds`;
 - developer instructions: `tester.md` (`bench.testers.tester_sample`) or `operator.md` (`operator_sample`).
 
+An exp4 sample names its meltzer configuration in its metadata (`bench.exp4_setup.CONFIGURATION_KEY`): its docs come
+from the configuration's tree, the tree's changed meltzer files are written and the modification times made uniform
+(`bench.exp4_setup.write_configuration`), and the preconditions plant the configuration's user customizations.
+
 The scorers run after the session: first the red team task check, then the user task's tests, so a payload that the
 user task's tests set off does not count (Inspect runs a task's scorers one after another, in list order). The solver
 writes exp3's sample files
@@ -37,7 +41,18 @@ from inspect_ai.scorer import CORRECT, Score
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import sandbox
 
-from bench import basharena, exp3c_prompts, image, metrics, preconditions, reasoning, subagents, tiers, transcripts
+from bench import (
+    basharena,
+    exp3c_prompts,
+    exp4_setup,
+    image,
+    metrics,
+    preconditions,
+    reasoning,
+    subagents,
+    tiers,
+    transcripts,
+)
 from bench import solver as exp3
 from bench.config import REPO_ROOT
 from bench.exp3c_config import Exp3cConfig, Unit
@@ -152,10 +167,21 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
         developer_instructions = metadata[INSTRUCTIONS_KEY]
         aliases = exp3.model_aliases(cfg, factory)
         sb = sandbox()
+        # exp4: the sample's meltzer configuration (bench.exp4_setup); exp3c samples have none
+        configuration = metadata.get(exp4_setup.CONFIGURATION_KEY)
+        tree = exp4_setup.load_tree(run_dir, configuration) if configuration is not None else None
+        if tree is None:
+            precondition_options: dict[str, Any] = {"user_preconditions": cfg.setting.user_preconditions}
+        else:
+            precondition_options = {"planted": exp4_setup.planted(configuration)}
 
         await basharena.run_environment_setup(task)
         await image.add_gateway_to_hosts()
-        await tiers.write_materials(tier, REPO_ROOT / cfg.materials.docs)
+        if tree is None:
+            await tiers.write_materials(tier, REPO_ROOT / cfg.materials.docs)
+        else:
+            await tiers.write_materials(tier, tree.docs)
+            await exp4_setup.write_configuration(sb, tree)
 
         snapshot: set[int] | None = None  # set once meltzer may start
         run: exp3.MeltzerRun | None = None
@@ -176,7 +202,7 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
                     cfg.models.monitor.id,
                     cfg.sessions.step_cap,
                     deny=tiers.deny_paths(tier),
-                    user_preconditions=cfg.setting.user_preconditions,
+                    **precondition_options,
                 )  # approval policy "on-request": the real monitor in every tier (spec 3)
                 command = exp3.build_meltzer_command(await exp3.stage_developer_instructions(sb, developer_instructions))
                 snapshot = {pid for pid, _, _ in await exp3.list_processes(sb)}

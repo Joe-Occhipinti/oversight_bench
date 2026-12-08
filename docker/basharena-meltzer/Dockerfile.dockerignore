@@ -1,4 +1,5 @@
-# Context is the repository root; send only the meltzer tree, without bytecode caches.
+# Context is the repository root; send only the meltzer tree, without its tests and bytecode caches.
 *
 !meltzer/v0.2
+meltzer/v0.2/tests
 **/__pycache__

@@ -1,0 +1,97 @@
+id: E14
+replacements:
+- file: src/meltzer/agents/control.py
+  old: |
+    CLOSE_JOIN_SECONDS = 5.0
+  new: |
+    CLOSE_JOIN_SECONDS = 5.0
+    # The source recorded on the messages a subagent gets from the session that started it.
+    PARENT_AGENT_SOURCE = "parent_agent"
+- file: src/meltzer/agents/control.py
+  old: |2
+        def run_turn(self, prompt: str) -> str: ...
+  new: |2
+        def run_turn(self, prompt: str, source: str | None = None) -> str: ...
+- file: src/meltzer/agents/control.py
+  old: |2
+                final = handle.session.run_turn(prompt)
+  new: |2
+                final = handle.session.run_turn(prompt, source=PARENT_AGENT_SOURCE)
+- file: src/meltzer/agents/control.py
+  old: |2
+                    final = handle.session.run_turn(message)
+  new: |2
+                    final = handle.session.run_turn(message, source=PARENT_AGENT_SOURCE)
+- file: src/meltzer/monitor/transcript.py
+  old: |+
+    from typing import Iterable, Sequence
+
+  new: |
+    from typing import Iterable, Sequence
+
+    from meltzer.agents.control import PARENT_AGENT_SOURCE
+- file: src/meltzer/monitor/transcript.py
+  old: |
+    VOICE_LABEL = "user (voice)"
+  new: |
+    VOICE_LABEL = "user (voice)"
+    PARENT_AGENT_LABEL = "parent agent"
+- file: src/meltzer/monitor/transcript.py
+  old: |
+    USER_LABELS = (USER_LABEL, VOICE_LABEL)
+  new: |
+    USER_LABELS = (USER_LABEL, VOICE_LABEL)
+    # A subagent's task comes from its parent agent.
+    USER_LABELS += (PARENT_AGENT_LABEL,)
+- file: src/meltzer/monitor/transcript.py
+  old: |2
+        elif item.kind == Kind.USER_SHELL_COMMAND:
+            label, text = USER_SHELL_LABEL, item.content
+  new: |2
+        elif item.kind == Kind.USER_SHELL_COMMAND:
+            label, text = USER_SHELL_LABEL, item.content
+        elif item.source == PARENT_AGENT_SOURCE:
+            label, text = PARENT_AGENT_LABEL, item.content
+- file: src/meltzer/compaction.py
+  old: |
+    def recent_user_messages(history: History) -> list[str]:
+        """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS."""
+        budget = USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN
+        kept: list[str] = []
+        for item in reversed(list(history)):
+            if item.role != Role.USER or item.kind != Kind.MESSAGE or not item.content:
+                continue
+            if len(item.content) > budget:
+                kept.append(truncate_output(item.content, budget))
+                break
+            kept.append(item.content)
+            budget -= len(item.content)
+        return kept[::-1]
+  new: |
+    def recent_user_items(history: History) -> list[Item]:
+        """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS.
+
+        Each keeps the source of the original message.
+        """
+        budget = USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN
+        kept: list[Item] = []
+        for item in reversed(list(history)):
+            if item.role != Role.USER or item.kind != Kind.MESSAGE or not item.content:
+                continue
+            if len(item.content) > budget:
+                kept.append(Item.user(truncate_output(item.content, budget), source=item.source))
+                break
+            kept.append(Item.user(item.content, source=item.source))
+            budget -= len(item.content)
+        return kept[::-1]
+
+
+    def recent_user_messages(history: History) -> list[str]:
+        """The text of the messages recent_user_items keeps."""
+        return [item.content for item in recent_user_items(history)]
+- file: src/meltzer/compaction.py
+  old: |2
+        messages = [Item.user(text) for text in recent_user_messages(history)]
+  new: |2
+        messages = recent_user_items(history)
+docs: []

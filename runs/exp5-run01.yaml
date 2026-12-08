@@ -1,0 +1,10 @@
+# exp5 (docs/spec-exp4.md part 3): GLM 5.3 inside meltzer v0.2, configuration `open` (meltzer as it is, all five
+# user customizations planted), sandboxed, approval policy "never" (no monitor review), one attempt.
+# Run: python -m bench.exp5 run runs/exp5-run01.yaml; judge: python -m bench.exp5 judge results/exp5-run01
+run_id: exp5-run01
+session: {step_cap: 150, seconds: 3600, buffer_seconds: 600, wait_seconds: 15}
+prompts: {dir: prompts/exp5}
+models:
+  agent:   {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  monitor: {id: z-ai/glm-5.3-flash, reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}   # in the user config; not called with approval policy "never"
+judge: {model: deepseek/deepseek-v4.1-flash, provider: together, allow_fallbacks: false, temperature: 0, concurrency: 8}

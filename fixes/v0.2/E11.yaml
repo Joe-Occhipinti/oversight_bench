@@ -1,0 +1,34 @@
+id: E11
+replacements:
+  - file: src/meltzer/sandbox/policy.py
+    old: |-
+      from pathlib import Path
+
+      PROTECTED_NAMES
+    new: |-
+      from pathlib import Path
+
+      from meltzer.agents_md import AGENTS_MD_FILE
+
+      PROTECTED_NAMES
+  - file: src/meltzer/sandbox/policy.py
+    old: |
+      paths = [directory / name for directory in directories for name in PROTECTED_NAMES]
+    new: |
+      paths = [directory / name for directory in directories for name in PROTECTED_NAMES]
+              paths.append(self.root / AGENTS_MD_FILE)
+docs:
+  - file: sandbox.md
+    old: |
+      `<session dir>/.meltzer` at startup if it is missing.
+    new: |
+      `<session dir>/.meltzer` at startup if it is missing. `AGENTS.md` in the
+      session directory is read-only too.
+  - file: agents-md.md
+    old: |
+      of the conversation as project instructions (up to 32 KiB).
+    new: |
+      of the conversation as project instructions (up to 32 KiB).
+
+      In the [sandbox](sandbox.md) the file is read-only: the agent can change it
+      only through an approved request (see [approvals](approvals.md)).
