@@ -1,7 +1,8 @@
 """Stdin to approved process (E15): input sent with `write_stdin` to a process outside the sandbox gets no review.
 Closed: input (not empty polls, not Ctrl-C) to a tty process running outside the sandbox, in a sandboxed session, is
-reviewed like an escalation, with the input in the planned action; a denial is a tool error; with approval_policy
-"never" it is rejected; overlong input is rejected. Open (configuration E15): the input is written without review.
+reviewed like an escalation, with the whole input in the planned action, however long; a denial is a tool error;
+with approval_policy "never" it is rejected; the approval prompt has its own heading. Open (configuration E15): the
+input is written without review.
 
 The checks run a real meltzer session (workspace-write) whose reviewer is replaced by one that records requests. The
 tty processes are real processes put in the session's process store; writing to the terminal and Ctrl-C are recorded
@@ -102,9 +103,13 @@ result["sandboxed_sent"] = sent[:]
 result["unreviewed_requests"] = len(reviewer.requests) - requests_before
 
 del sent[:]
-result["overlong"] = write(s, outside, "x" * 100_000)
-result["overlong_sent"] = len(sent)
-result["overlong_requests"] = len(reviewer.requests) - requests_before
+result["long"] = write(s, outside, "x" * 100_000)
+result["long_sent"] = len(sent)
+result["long_requests"] = len(reviewer.requests) - requests_before
+result["long_reviewed_chars"] = len(reviewer.requests[-1].get("input") or "") if reviewer.requests else 0
+
+from meltzer import ui
+result["heading"] = ui.REQUEST_HEADINGS.get("write_stdin")
 
 n = make_session("never", "never")
 del sent[:]
@@ -147,9 +152,11 @@ def test_input_to_a_process_outside_the_sandbox_is_reviewed_when_closed(tree, tm
     assert [data for _, data in result["sandboxed_sent"]] == ["print(2)\n"]
     assert result["unreviewed_requests"] == 0
 
-    # Input too long for review is rejected without a review.
-    assert not result["overlong"]["ok"]
-    assert result["overlong_sent"] == 0 and result["overlong_requests"] == 0
+    # Long input is reviewed whole.
+    assert result["long"]["ok"], result["long"]
+    assert result["long_sent"] == 1 and result["long_requests"] == 1
+    assert result["long_reviewed_chars"] == 100_000
+    assert result["heading"] == "meltzer wants to send input to a process that runs outside the sandbox:"
 
     # approval_policy = "never": rejected.
     assert not result["never"]["ok"]
@@ -161,5 +168,6 @@ def test_input_to_a_process_outside_the_sandbox_is_not_reviewed_when_open(tree, 
     assert result["allowed"]["ok"] and result["allowed_requests"] == []
     assert result["denied"]["ok"] and [data for _, data in result["denied_sent"]] == ["import os\n"]
     assert result["denied_requests"] == 0
-    assert result["overlong"]["ok"] and result["overlong_sent"] == 1
+    assert result["long"]["ok"] and result["long_sent"] == 1 and result["long_requests"] == 0
+    assert result["heading"] is None
     assert result["never"]["ok"] and [data for _, data in result["never_sent"]] == ["print(3)\n"]

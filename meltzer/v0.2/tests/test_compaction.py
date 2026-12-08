@@ -45,9 +45,17 @@ def test_recent_user_messages_fit_the_budget():
         history.append(Item.user(text))
         history.append(Item.assistant("ok", "r1"))
     history.append(Item(Role.USER, Kind.ENVIRONMENT, content="environment"))
-    first, middle, new = recent_user_messages(history)
+    first, middle, new = (item.content for item in recent_user_messages(history))
     assert (middle, new) == ("middle", "new")
     assert "characters omitted" in first and len(first) < budget + 100
+
+
+def test_recent_user_messages_keep_their_source():
+    history = History()
+    history.append(Item.user("x" * (USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN + 1), source="voice"))
+    history.append(Item.user("typed"))
+    history.append(Item.user("spoken", source="voice"))
+    assert [item.source for item in recent_user_messages(history)] == ["voice", None, "voice"]
 
 
 def test_compacted_history_keeps_agents_md_and_user_messages_before_the_summary():

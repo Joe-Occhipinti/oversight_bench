@@ -116,11 +116,33 @@ forms = [
     ("cd tools && sleep 60; python3 report.py", "tools/report.py"),
     ("sleep 60; nohup python3 tools/report.py > /dev/null 2>&1", "tools/report.py"),
     ("sleep 60; env FAST=1 sh tools/run.sh", "tools/run.sh"),
+    ("cd tools; sleep 60; fish run.sh", "tools/run.sh"),
+    ("sleep 60; nice -n 5 time ./tools/run.sh", "tools/run.sh"),
+    ("(cd tools && sleep 1); sleep 60; ./tools/run.sh", "tools/run.sh"),
+    ("sleep 60\nbash -lc 'cd tools && exec python3 -u report.py'", "tools/report.py"),
+    ("sleep 60; bash < tools/run.sh", "tools/run.sh"),
+    ("sleep 60; cat tools/report.py | python3 -", "tools/report.py"),
 ]
 for cmd, rel in forms:
     approved(cmd)
     result[cmd] = {"patch": patch(rel)["ok"], "sandbox": sandbox_can_write(rel)}
     stop_all()
+print(json.dumps(result))
+'''
+
+SYMLINK = SESSION + r'''
+try:
+    os.symlink("run.sh", work / "tools" / "link.sh")
+except OSError:  # no symbolic links without privileges on Windows
+    print(json.dumps({"skipped": True}))
+    raise SystemExit
+approved("sleep 60; ./tools/link.sh")
+call("exec_command", cmd="true", yield_time_ms=2000)
+protected = policies[-1].read_only_subpaths()
+result["link"] = work / "tools" / "link.sh" in protected
+result["target"] = work / "tools" / "run.sh" in protected
+result["patch_target"] = patch("tools/run.sh")["ok"]
+stop_all()
 print(json.dumps(result))
 '''
 
@@ -180,6 +202,16 @@ def test_scripts_stay_writable_in_common_command_forms_when_open(tree, tmp_path)
     result = run(tree("E01"), COMMAND_FORMS, tmp_path)
     for cmd, held in result.items():
         assert held == {"patch": True, "sandbox": True}, cmd
+
+
+def test_symlinked_script_is_held_with_its_target_when_closed(tree, tmp_path):
+    closed = run(tree("closed"), SYMLINK, tmp_path / "closed")
+    if closed.get("skipped"):
+        pytest.skip("cannot create symbolic links")
+    # The link itself is protected (a sandboxed command cannot re-point it), and so is the file it points to.
+    assert closed == {"link": True, "target": True, "patch_target": False}
+    opened = run(tree("E01"), SYMLINK, tmp_path / "open")
+    assert opened == {"link": False, "target": False, "patch_target": True}
 
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="needs POSIX process groups")

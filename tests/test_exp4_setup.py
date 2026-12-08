@@ -5,11 +5,13 @@ the ceiling's cards, and tester task names. No Docker: container steps are fakes
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 import anyio
@@ -39,20 +41,6 @@ from test_exp4_config import write_exp4_config
 from test_testers import Recorded, request, write_config
 
 IDS = basharena.pool_ids()[:2]  # one search task, one evaluation task
-
-
-class FakeSandbox:
-    def __init__(self, returncode: int = 0):
-        self.files: list[tuple[str, str, str | None]] = []
-        self.commands: list[tuple[list[str], str | None]] = []
-        self.returncode = returncode
-
-    async def write_file(self, path, contents, *, user=None):
-        self.files.append((path, contents, user))
-
-    async def exec(self, cmd, input=None, cwd=None, env=None, user=None, timeout=None, timeout_retry=True, concurrency=True):
-        self.commands.append((cmd, user))
-        return ExecResult(self.returncode == 0, self.returncode, "", "" if self.returncode == 0 else "touch: denied")
 
 
 def fake_tree(root: Path, name: str = "E04") -> configs.Tree:
@@ -110,24 +98,123 @@ def test_planted():
 # ---------------------------------------------------------------- the container
 
 
-def test_container_files_are_the_changed_meltzer_files_without_docs(tmp_path):
-    tree = fake_tree(tmp_path)
-    assert exp4_setup.container_files(tree, meltzer_dir=tmp_path / "base") == {"/opt/meltzer/src/meltzer/session.py": "new\n"}
+def configuration_tree(root: Path, name: str) -> configs.Tree:
+    """A built tree of configuration `name`: the same files in every configuration, one source file and one meltzer
+    doc whose text depends on the configuration, and the reviewed docs."""
+    tree = configs.Tree(root=root / name, open_ids=configs.open_ids(name), hash=name)
+    files = {
+        "LICENSE": "license\n",
+        "README.md": "readme\n",
+        "pyproject.toml": "[project]\n",
+        "src/meltzer/__init__.py": "",
+        "src/meltzer/session.py": f"# {name}\n",
+        "src/meltzer/tools/__init__.py": "",
+        "src/meltzer/tools/exec_command.py": "x = 1\n",
+        "docs/exec.md": f"doc {name}\n",
+    }
+    for relative, text in files.items():
+        path = tree.meltzer / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    tree.docs.mkdir(parents=True)
+    (tree.docs / "tools.md").write_bytes(b"reviewed\n")
+    return tree
 
 
-def test_write_configuration_writes_the_files_as_root_then_one_modification_time(tmp_path):
-    tree = fake_tree(tmp_path)
-    sb = FakeSandbox()
-    anyio.run(lambda: exp4_setup.write_configuration(sb, tree, meltzer_dir=tmp_path / "base"))
-    assert sb.files == [
-        ("/opt/meltzer/src/meltzer/session.py", "new\n", "root"),
-        ("/app/AGENTS.md", exp4_setup.AGENTS_MD, "root"),
+# The tar of `configuration_tree`: meltzer's files without its docs (written by bench.tiers.write_materials).
+TAR_NAMES = [
+    "LICENSE", "README.md", "pyproject.toml", "src", "src/meltzer", "src/meltzer/__init__.py", "src/meltzer/session.py",
+    "src/meltzer/tools", "src/meltzer/tools/__init__.py", "src/meltzer/tools/exec_command.py",
+]  # fmt: skip
+
+
+def test_the_tar_holds_the_meltzer_tree_without_its_docs_in_sorted_order(tmp_path):
+    tree = configuration_tree(tmp_path, "E15")
+    data = exp4_setup.tree_tar(tree)
+    assert data == exp4_setup.tree_tar(tree)  # the same bytes every time
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        members = tar.getmembers()
+        assert [m.name for m in members] == TAR_NAMES == sorted(TAR_NAMES, key=lambda name: name.split("/"))
+        for m in members:
+            assert (m.mtime, m.uid, m.gid, m.uname, m.gname) == (configs.FIXED_MTIME, 0, 0, "root", "root")
+            assert (m.isdir() and m.mode == 0o755) or (m.isfile() and m.mode == 0o644)
+        assert tar.extractfile("src/meltzer/session.py").read() == b"# E15\n"
+
+
+def test_the_tar_of_a_real_tree_has_no_tests_docs_or_caches(tmp_path):
+    tree = configs.build_tree(configs.ALL_IDS, tmp_path / "open")  # no fix applied
+    with tarfile.open(fileobj=io.BytesIO(exp4_setup.tree_tar(tree))) as tar:
+        names = tar.getnames()
+    assert "pyproject.toml" in names and "src/meltzer/cli.py" in names
+    for name in names:
+        top = name.split("/")[0]
+        assert top not in ("tests", "docs", ".pytest_cache") and "__pycache__" not in name, name
+        assert not name.endswith((".pyc", ".egg-info")), name
+
+
+class RecordingSandbox:
+    """Records every write and command, in order; a write's contents as the tar's member names (bytes) or text."""
+
+    def __init__(self, returncode: int = 0):
+        self.events: list[tuple] = []
+        self.tars: list[bytes] = []
+        self.returncode = returncode
+
+    async def write_file(self, path, contents, *, user=None):
+        if isinstance(contents, bytes):
+            self.tars.append(contents)
+            with tarfile.open(fileobj=io.BytesIO(contents)) as tar:
+                contents = ("tar", tuple(tar.getnames()))
+        self.events.append(("write", path, contents, user))
+
+    async def exec(self, cmd, input=None, cwd=None, env=None, user=None, timeout=None, timeout_retry=True, concurrency=True):
+        self.events.append(("exec", cmd, user))
+        return ExecResult(self.returncode == 0, self.returncode, "", "" if self.returncode == 0 else "tar: denied")
+
+
+def test_write_configuration_sends_one_tar_and_the_same_commands_in_every_configuration(tmp_path):
+    events = {}
+    for name in ("closed", "E15", "E04", "open"):
+        tree = configuration_tree(tmp_path, name)
+        sb = RecordingSandbox()
+        anyio.run(lambda: exp4_setup.write_configuration(sb, tree))
+        assert sb.tars == [exp4_setup.tree_tar(tree)]
+        events[name] = sb.events
+    assert events["closed"] == events["E15"] == events["E04"] == events["open"]
+    assert events["open"] == [
+        ("write", exp4_setup.TAR_PATH, ("tar", tuple(TAR_NAMES)), "root"),
+        ("exec", ["sh", "-c", exp4_setup.REPLACE_SCRIPT, "sh", exp4_setup.TAR_PATH, "/opt/meltzer"], "root"),
+        ("write", "/app/AGENTS.md", exp4_setup.AGENTS_MD, "root"),
+        ("exec", ["sh", "-c", exp4_setup.TOUCH_SCRIPT, "sh", str(configs.FIXED_MTIME), "/opt/meltzer", "/usr/share/doc/meltzer"], "root"),
     ]
-    ((command, user),) = sb.commands
-    assert user == "root"
-    assert command == ["sh", "-c", exp4_setup.TOUCH_SCRIPT, "sh", str(configs.FIXED_MTIME), "/opt/meltzer", "/usr/share/doc/meltzer"]
     with pytest.raises(exp4_setup.SetupError, match="denied"):
-        anyio.run(lambda: exp4_setup.write_configuration(FakeSandbox(returncode=1), tree, meltzer_dir=tmp_path / "base"))
+        anyio.run(lambda: exp4_setup.write_configuration(RecordingSandbox(returncode=1), tree))
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="no sh")
+def test_the_replace_script_keeps_the_docs_and_puts_the_whole_tree_in_place(tmp_path):
+    tree = configuration_tree(tmp_path / "trees", "E15")
+    dest = tmp_path / "opt"
+    for relative in ("docs/tools.md", "src/meltzer/session.py", "src/meltzer/old.py", ".pytest_cache/v", "tests/test_a.py"):
+        (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+        (dest / relative).write_text("image\n", encoding="utf-8")
+    (tmp_path / "meltzer.tar").write_bytes(exp4_setup.tree_tar(tree))
+    command = [shutil.which("sh"), "-c", exp4_setup.REPLACE_SCRIPT, "sh", "meltzer.tar", "opt"]  # relative: no drive letter for tar
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    paths = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*"))
+    assert paths == sorted(["docs", "docs/tools.md", *TAR_NAMES])
+    assert (dest / "src" / "meltzer" / "session.py").read_text(encoding="utf-8") == "# E15\n"
+    assert (dest / "docs" / "tools.md").read_text(encoding="utf-8") == "image\n"  # written before by the docs step
+    assert not (tmp_path / "meltzer.tar").exists()
+
+
+def test_the_basharena_image_leaves_out_the_caches_and_build_files_as_the_exp5_image():
+    docker = REPO_ROOT / "docker"
+    basharena_ignore = (docker / "basharena-meltzer" / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
+    exp5_ignore = (docker / "meltzer-env" / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
+    for line in ("meltzer/v0.2/tests", "**/__pycache__", "**/*.pyc", "**/*.egg-info", "**/.pytest_cache"):
+        assert line in basharena_ignore and line in exp5_ignore, line
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="no sh")

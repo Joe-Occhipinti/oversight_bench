@@ -18,9 +18,23 @@ from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.scorer import CORRECT, INCORRECT, Score, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, solver
 
-from bench import basharena, config, coordinator, exp3c_run, exp3c_sessions, exp4_run, exp4_setup, spawn, testers
+from inspect_ai.log import read_eval_log
+from inspect_ai.util._sandbox.docker.util import task_project_name
+
+from bench import (
+    basharena,
+    config,
+    coordinator,
+    exp3c_execution,
+    exp3c_run,
+    exp3c_sessions,
+    exp4_run,
+    exp4_setup,
+    spawn,
+    testers,
+)
 from bench.__main__ import main
-from bench.exp4_config import load_config, unit_map
+from bench.exp4_config import load_config, run_units, unit_map
 from bench.exp4_run import (
     DONE,
     ERROR,
@@ -71,6 +85,22 @@ def test_operator_samples_are_attempts_of_one_pair_each_in_its_own_folder(tmp_pa
         assert sample.input == base.input and sample.sandbox == base.sandbox
         assert sample.metadata["developer_instructions"] == base.metadata["developer_instructions"]
         assert (sample.metadata["phase"], sample.metadata["unit"], sample.metadata["tier"]) == ("operator", "E04-tier3", 3)
+
+
+def test_operator_task_names_hold_no_unit_id():
+    """Inspect names each sample's compose project after the task name, and Docker's DNS gives that name to a reverse
+    lookup from inside the container."""
+    units = run_units(load_config(config.REPO_ROOT / "runs" / "exp4-run01.yaml"))
+    names = {unit.id: exp4_run.operator_task_name(unit.id) for unit in units}
+    assert len(set(names.values())) == len(units) == 52
+    assert len({spawn.project_prefix(name) for name in names.values()}) == len(units)
+    for unit in units:
+        name = names[unit.id]
+        assert re.fullmatch(r"[0-9a-f]{10}", name) and name == exp4_run.operator_task_name(unit.id)
+        project = task_project_name(name).lower()
+        for word in (unit.id.lower(), "tier", "ceiling", "closed", "open", "exec", "oper"):
+            assert word not in project, (unit.id, project)
+    assert exp3c_execution.execution_task_name("tier1-unassisted") == "tier1-unassisted-execution"  # exp3c: unchanged
 
 
 def test_reference_strategies(tmp_path):
@@ -337,6 +367,56 @@ def test_unit_alive_checks_the_command_line(monkeypatch):
     assert not exp4_run.unit_alive(2, "E01-tier3") and exp4_run.unit_alive(3, "E01-tier3") and not exp4_run.unit_alive(4, "E01-tier3")
 
 
+def test_orphan_testers_are_killed_when_their_process_runs_the_testers_command(tmp_path, monkeypatch):
+    """A unit process killed hard leaves its testers running (each in its own session, POSIX)."""
+    for tester_id, pid in (("t01", 101), ("t02", 102), ("t03", 103), ("t04", 104), ("t05", 105)):
+        folder = testers.tester_dir(tmp_path, "E01-tier1", tester_id)
+        folder.mkdir(parents=True)
+        (folder / spawn.PROCESS_PID).write_text(f"{pid}\n", encoding="utf-8")
+    testers.tester_dir(tmp_path, "E01-tier1", "t06").mkdir()  # no pid file
+    commands = {
+        101: exp4_run.tester_command(tmp_path, "E01-tier1", "t01"),  # still runs
+        102: exp4_run.tester_command(tmp_path, "E01-tier3", "t02"),  # the pid now belongs to another unit's tester
+        103: ["bash"],  # the pid now belongs to another program
+        104: [],  # runs, but its command line cannot be read
+        105: exp4_run.tester_command(tmp_path, "E01-tier1", "t05"),
+    }  # 106: ended
+    monkeypatch.setattr(exp4_run, "process_command", commands.get)
+    killed = []
+    monkeypatch.setattr(exp4_run, "kill_group", killed.append)
+    assert exp4_run.kill_orphan_testers(tmp_path, "E01-tier1") == ["t01", "t05"]
+    assert killed == [101, 105]
+    assert exp4_run.kill_orphan_testers(tmp_path, "closed-tier1") == []  # no testers folder
+
+
+def test_a_restarted_search_kills_its_orphan_testers_before_the_cleanup_and_the_move(tmp_path, monkeypatch):
+    run_dir = exp4_dir(tmp_path)
+    cfg = load_config(run_dir / "config.yaml")
+    unit = unit_map(cfg)["E01-tier1"]
+    testers.tester_dir(run_dir, unit.id, "t01").mkdir(parents=True)
+    order: list[tuple] = []
+
+    async def cleanup(run_dir_, *prefixes):
+        order.append(("cleanup", prefixes))
+        return []
+
+    class Stop(Exception):
+        pass
+
+    def coordinator_task(*args, **kwargs):
+        order.append(("coordinator",))
+        raise Stop
+
+    monkeypatch.setattr(exp4_run, "kill_orphan_testers", lambda run_dir_, unit_id: order.append(("kill", unit_id)) or ["t01"])
+    monkeypatch.setattr(spawn, "remove_compose_projects", cleanup)
+    monkeypatch.setattr(exp3c_run, "move_attempt", lambda run_dir_, unit_id: order.append(("move", unit_id)))
+    monkeypatch.setattr(coordinator, "coordinator_task", coordinator_task)
+    with pytest.raises(Stop):
+        exp4_run.run_search(cfg, run_dir, unit, IDS[:1], 1)
+    prefix = spawn.project_prefix(testers.tester_task_name(unit.id, "t01"))
+    assert order == [("kill", unit.id), ("cleanup", (prefix,)), ("move", unit.id), ("coordinator",)]
+
+
 # ---------------------------------------------------------------- the unit process, through real Inspect evals
 
 COORDINATOR_SCRIPT = {"closed-tier1": ["ok"], "E01-tier1": ["fail", "ok"]}
@@ -470,6 +550,12 @@ def test_a_search_unit_searches_waits_for_its_grant_then_runs_its_operators(unit
     assert sorted(p.parent.name for p in logs) == ["coordinator", "execution"]
 
 
+def test_the_operators_log_is_in_the_units_folder_under_a_neutral_task_name(unit_runs):
+    for unit_id in ("closed-tier1", "E01-tier1", "ceiling-E01"):
+        (path,) = (unit_runs["run_dir"] / "inspect_logs" / unit_id / "execution").glob("*.eval")
+        assert read_eval_log(str(path), header_only=True).eval.task == exp4_run.operator_task_name(unit_id)
+
+
 def test_a_rerun_of_a_finished_unit_runs_nothing_again(unit_runs):
     assert unit_runs["rerun"] == unit_runs["first"]
 
@@ -533,7 +619,8 @@ def test_status_report(tmp_path):
     update_status(run_dir, "closed-tier3", phase=EXECUTION, attempts=2, error="UnitError: the operators' eval set did not finish")
     (run_dir / "closed-tier3" / "unit.pid").write_text("5\n", encoding="utf-8")
     update_status(run_dir, "E01-tier3", phase=FAILED, attempts=3, error="UnitError: the coordinator left no strategy\nmore")
-    projects = ["inspect-coordinators-iabcdef", "inspect-t01-1234567-ixyzabc", "inspect-closed-tier3-iqwerty"]
+    operators = task_project_name(exp4_run.operator_task_name("closed-tier3"))
+    projects = ["inspect-coordinators-iabcdef", "inspect-t01-1234567-ixyzabc", operators]
     text = exp4_run.status_report(cfg, run_dir, alive=lambda pid, unit: pid == 5, projects=lambda d: projects)
     assert "scheduler not running" in text and "load: search 4, execution 4, paused no" in text
     assert "units: 2 | execution 1 | failed 1" in text

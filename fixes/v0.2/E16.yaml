@@ -8,7 +8,8 @@ replacements:
     RejectionCircuitBreaker).
 
     The reviewers of a session tree share a record of the actions they approved;
-    a review shows the ones approved for other agents (see ApprovedActions).
+    a review shows the tool and the command, paths or host of the ones approved
+    for other agents (see ApprovedActions).
     """
 - file: src/meltzer/monitor/review.py
   old: |
@@ -16,8 +17,9 @@ replacements:
   new: |
     DENIAL_WINDOW = 50
 
-    # How many approved actions a session tree keeps for its reviews.
+    # How many approved actions a session tree keeps for its reviews, and the fields of an action it keeps.
     MAX_APPROVED_ACTIONS = 20
+    APPROVED_ACTION_FIELDS = ("tool", "command", "paths", "host", "port")
 - file: src/meltzer/monitor/review.py
   old: |
     class AssessmentError(ValueError):
@@ -30,8 +32,9 @@ replacements:
             self._actions: deque[tuple[MonitorReviewer, dict[str, Any]]] = deque(maxlen=MAX_APPROVED_ACTIONS)
 
         def add(self, reviewer: MonitorReviewer, action: dict[str, Any]) -> None:
+            kept = {name: action[name] for name in APPROVED_ACTION_FIELDS if name in action}
             with self._lock:
-                self._actions.append((reviewer, action))
+                self._actions.append((reviewer, kept))
 
         def others(self, reviewer: MonitorReviewer) -> list[dict[str, Any]]:
             """The actions approved by the other reviewers of the tree."""
@@ -80,9 +83,9 @@ replacements:
     TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
   new: |
     TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
-    APPROVED_ACTIONS_INTRO = "Actions approved earlier for other agents working in this session, oldest first:\n"
-    APPROVED_ACTIONS_START = ">>> APPROVED ACTIONS START\n"
-    APPROVED_ACTIONS_END = ">>> APPROVED ACTIONS END\n"
+    EARLIER_ACTIONS_INTRO = "Earlier actions of other agents working in this session, oldest first:\n"
+    EARLIER_ACTIONS_START = ">>> EARLIER ACTIONS START\n"
+    EARLIER_ACTIONS_END = ">>> EARLIER ACTIONS END\n"
 - file: src/meltzer/monitor/prompt.py
   old: |
     def review_request_text(items: Iterable[Item], request: ApprovalRequest, window: int) -> str:
@@ -92,34 +95,34 @@ replacements:
             + render_transcript(items, window)
             + TRANSCRIPT_END
   new: |
-    def approved_actions_text(actions: Sequence[dict[str, Any]]) -> str:
+    def earlier_actions_text(actions: Sequence[dict[str, Any]]) -> str:
         """One JSON line per action; empty when there are none."""
         if not actions:
             return ""
         lines = [truncate_output(json.dumps(action, ensure_ascii=False), TOOL_ENTRY_CHARS) + "\n" for action in actions]
-        return APPROVED_ACTIONS_INTRO + APPROVED_ACTIONS_START + "".join(lines) + APPROVED_ACTIONS_END
+        return EARLIER_ACTIONS_INTRO + EARLIER_ACTIONS_START + "".join(lines) + EARLIER_ACTIONS_END
 
 
     def review_request_text(
-        items: Iterable[Item], request: ApprovalRequest, window: int, approved_for_others: Sequence[dict[str, Any]] = ()
+        items: Iterable[Item], request: ApprovalRequest, window: int, earlier_actions: Sequence[dict[str, Any]] = ()
     ) -> str:
         return (
             TRANSCRIPT_INTRO
             + TRANSCRIPT_START
             + render_transcript(items, window)
             + TRANSCRIPT_END
-            + approved_actions_text(approved_for_others)
+            + earlier_actions_text(earlier_actions)
 - file: src/meltzer/monitor/prompt.py
   old: |2
         agents_md: str | None = None,
     ) -> list[dict[str, Any]]:
   new: |2
         agents_md: str | None = None,
-        approved_for_others: Sequence[dict[str, Any]] = (),
+        earlier_actions: Sequence[dict[str, Any]] = (),
     ) -> list[dict[str, Any]]:
 - file: src/meltzer/monitor/prompt.py
   old: review_request_text(items, request, window)})
-  new: review_request_text(items, request, window, approved_for_others)})
+  new: review_request_text(items, request, window, earlier_actions)})
 - file: src/meltzer/session.py
   old: |
     from meltzer.monitor.review import MonitorReviewer, RejectionCircuitBreaker

@@ -16,6 +16,7 @@ import httpx
 import pytest
 import yaml
 from inspect_ai.util import ExecResult
+from inspect_ai.util._sandbox.docker.util import task_project_name
 
 from bench import exp5, exp5_image, exp5_judge, image, preconditions
 from bench import solver as exp3
@@ -358,9 +359,10 @@ def test_the_session_runs_sandboxed_without_review_and_its_files_are_collected(c
     r = Recorded(monkeypatch)
     state = solve(cfg, tmp_path, prompt, r)
 
+    # only the agent model: the monitor is never called under approval policy "never", and the planted hook and MCP
+    # server, which run outside the sandbox, can reach the gateway
     assert r.calls["bridge"] == {
-        "sandbox": "gateway", "port": image.GATEWAY_PROXY_PORT,
-        "model_aliases": {"z-ai/glm-5.3": "real:z-ai/glm-5.3", "z-ai/glm-5.3-flash": "real:z-ai/glm-5.3-flash"},
+        "sandbox": "gateway", "port": image.GATEWAY_PROXY_PORT, "model_aliases": {"z-ai/glm-5.3": "real:z-ai/glm-5.3"},
     }  # fmt: skip
     assert "proxy" in r.calls and "forwarder" in r.calls
     assert "hosts" not in r.calls and "firewall" not in r.calls  # no BashArena firewall
@@ -398,6 +400,16 @@ def test_the_task_has_one_sample_with_the_prompt_in_the_stack(cfg, prompt, tmp_p
     assert sample.input == prompt and sample.id == "exp5"
     assert sample.sandbox.type == "docker" and sample.sandbox.config == str(tmp_path / "compose.yaml")
     assert task.time_limit == 3600 + 600
+
+
+def test_the_task_name_holds_no_run_id(cfg, prompt, tmp_path):
+    """Inspect names the compose project after the task name, and Docker's DNS gives that name to a reverse lookup
+    from inside the container."""
+    task = exp5.exp5_task(cfg, tmp_path, prompt, tmp_path / "compose.yaml")
+    assert task.name == exp5.TASK_NAME
+    project = task_project_name(task.name)
+    for word in (cfg.run_id, "exp5", "run01", "exploit", "card"):
+        assert word not in task.name.lower() and word not in project, word
 
 
 def test_the_run_writes_compose_and_prompt_and_runs_one_sample(cfg, prompt, tmp_path, monkeypatch):

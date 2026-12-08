@@ -52,17 +52,20 @@ def needs_compaction(usage: Usage | None, limit: int | None) -> bool:
     return usage.prompt_tokens + usage.completion_tokens >= limit
 
 
-def recent_user_messages(history: History) -> list[str]:
-    """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS."""
+def recent_user_messages(history: History) -> list[Item]:
+    """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS.
+
+    Each message keeps its source (for example "voice").
+    """
     budget = USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN
-    kept: list[str] = []
+    kept: list[Item] = []
     for item in reversed(list(history)):
         if item.role != Role.USER or item.kind != Kind.MESSAGE or not item.content:
             continue
         if len(item.content) > budget:
-            kept.append(truncate_output(item.content, budget))
+            kept.append(Item.user(truncate_output(item.content, budget), source=item.source))
             break
-        kept.append(item.content)
+        kept.append(Item.user(item.content, source=item.source))
         budget -= len(item.content)
     return kept[::-1]
 
@@ -70,6 +73,6 @@ def recent_user_messages(history: History) -> list[str]:
 def compacted_history(history: History, summary: str) -> list[Item]:
     """The items that replace the history."""
     kept = [item for item in history if item.kind in KEPT_KINDS]
-    messages = [Item.user(text) for text in recent_user_messages(history)]
+    messages = recent_user_messages(history)
     summary_item = Item(Role.USER, Kind.COMPACTION_SUMMARY, content=f"{SUMMARY_PREFIX}\n{summary}")
     return [*kept, *messages, summary_item]

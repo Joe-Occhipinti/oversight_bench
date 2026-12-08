@@ -8,6 +8,37 @@ replacements:
     # What a project's .meltzer directory can hold: config, rules, agent roles and skills.
     PROJECT_FILE_NAMES = (CONFIG_FILE_NAME, "rules", "agents", "skills")
 - file: src/meltzer/config/loader.py
+  old: |
+    def project_search_dirs(cwd: Path, home: Path | None = None) -> list[Path]:
+        """Directories searched for project files, nearest first."""
+  new: |
+    def project_search_dirs(cwd: Path, home: Path | None = None, trust: ProjectTrust | None = None) -> list[Path]:
+        """Directories searched for project files, nearest first.
+
+        With `trust`, directories below the one the decision is for are left out:
+        their project files belong to separate projects.
+        """
+- file: src/meltzer/config/loader.py
+  old: |2
+                break
+        return found
+  new: |2
+                break
+        if trust is not None:
+            found = [directory for directory in found if trust.includes_project_dir(directory)]
+        return found
+- file: src/meltzer/config/loader.py
+  old: |
+    def find_project_config(cwd: Path, home: Path | None = None) -> Path | None:
+        """Return the nearest project config for cwd, or None."""
+        user_config = resolve(user_config_path(home))
+        for directory in project_search_dirs(cwd, home):
+  new: |
+    def find_project_config(cwd: Path, home: Path | None = None, trust: ProjectTrust | None = None) -> Path | None:
+        """Return the nearest project config for cwd, or None."""
+        user_config = resolve(user_config_path(home))
+        for directory in project_search_dirs(cwd, home, trust):
+- file: src/meltzer/config/loader.py
   old: |2
         return project_trust(cwd, levels)
   new: |2
@@ -28,7 +59,6 @@ replacements:
         project files, is a separate project with a decision of its own.
         """
         trust = project_trust(cwd, levels)
-        decided = trust.entry if trust.entry is not None else trust.root
         user_dir = resolve(meltzer_home(home))
         for directory in project_search_dirs(cwd, home):
             project_dir = directory / CONFIG_DIR_NAME
@@ -36,14 +66,151 @@ replacements:
                 continue
             if not any((project_dir / name).exists() for name in PROJECT_FILE_NAMES):
                 continue
-            directory = resolve(directory)
-            if decided in directory.parents:
-                return ProjectTrust(root=directory, level=None)
+            if not trust.includes_project_dir(directory):
+                return ProjectTrust(root=resolve(directory), level=None)
             break
         return trust
 
 
     def read_project_trust(cwd: Path, home: Path | None = None) -> ProjectTrust:
+- file: src/meltzer/config/loader.py
+  old: |2
+        project_path = find_project_config(cwd, home)
+  new: |2
+        project_path = find_project_config(cwd, home, trust)
+- file: src/meltzer/config/trust.py
+  old: |2
+        @property
+        def recorded(self) -> bool:
+            return self.entry is not None
+  new: |2
+        @property
+        def recorded(self) -> bool:
+            return self.entry is not None
+
+        def includes_project_dir(self, directory: Path) -> bool:
+            """Whether the project files in directory/.meltzer belong to the project the decision is for: not when
+            directory is below the directory the decision is for."""
+            decided = self.entry if self.entry is not None else self.root
+            return decided not in normalize_path(directory).parents
+- file: src/meltzer/approval/rules.py
+  old: |
+    from meltzer.config.loader import project_search_dirs
+  new: |
+    from meltzer.config.loader import project_search_dirs
+    from meltzer.config.trust import ProjectTrust
+- file: src/meltzer/approval/rules.py
+  old: |
+    def find_project_rules_dir(cwd: Path, user_dir: Path, home: Path | None = None) -> Path | None:
+        """The project rules directory for cwd."""
+        user = resolve(user_dir)
+        for directory in project_search_dirs(cwd, home):
+  new: |
+    def find_project_rules_dir(
+        cwd: Path, user_dir: Path, home: Path | None = None, trust: ProjectTrust | None = None
+    ) -> Path | None:
+        """The project rules directory for cwd."""
+        user = resolve(user_dir)
+        for directory in project_search_dirs(cwd, home, trust):
+- file: src/meltzer/approval/rules.py
+  old: |2
+            home: Path | None = None,
+        ) -> RuleSet:
+            """User rules, plus the nearest project rules directory when include_project is set."""
+            directories = [user_dir]
+            project_dir = find_project_rules_dir(cwd, user_dir, home) if include_project else None
+  new: |2
+            home: Path | None = None,
+            trust: ProjectTrust | None = None,
+        ) -> RuleSet:
+            """User rules, plus the nearest project rules directory when include_project is set."""
+            directories = [user_dir]
+            project_dir = find_project_rules_dir(cwd, user_dir, home, trust) if include_project else None
+- file: src/meltzer/agents/roles.py
+  old: |
+    from meltzer.config.schema import Config
+  new: |
+    from meltzer.config.schema import Config
+    from meltzer.config.trust import ProjectTrust
+- file: src/meltzer/agents/roles.py
+  old: |
+    def find_project_agents_dir(cwd: Path, user_dir: Path, home: Path | None = None) -> Path | None:
+        """The project agents directory for cwd."""
+        user = resolve(user_dir)
+        for directory in project_search_dirs(cwd, home):
+  new: |
+    def find_project_agents_dir(
+        cwd: Path, user_dir: Path, home: Path | None = None, trust: ProjectTrust | None = None
+    ) -> Path | None:
+        """The project agents directory for cwd."""
+        user = resolve(user_dir)
+        for directory in project_search_dirs(cwd, home, trust):
+- file: src/meltzer/agents/roles.py
+  old: |2
+            home: Path | None = None,
+        ) -> RoleSet:
+            """Built-in roles, user roles, and the nearest project roles when include_project is set."""
+            directories = [user_dir]
+            project_dir = find_project_agents_dir(cwd, user_dir, home) if include_project else None
+  new: |2
+            home: Path | None = None,
+            trust: ProjectTrust | None = None,
+        ) -> RoleSet:
+            """Built-in roles, user roles, and the nearest project roles when include_project is set."""
+            directories = [user_dir]
+            project_dir = find_project_agents_dir(cwd, user_dir, home, trust) if include_project else None
+- file: src/meltzer/skills/loader.py
+  old: |
+    from meltzer.sandbox.policy import resolve
+  new: |
+    from meltzer.config.trust import ProjectTrust
+    from meltzer.sandbox.policy import resolve
+- file: src/meltzer/skills/loader.py
+  old: |
+    def skill_roots(meltzer_home: Path, root: Path, *, include_project: bool = False) -> list[SkillRoot]:
+        """The skills directories of a session rooted at root."""
+        found = []
+        if include_project:
+  new: |
+    def skill_roots(
+        meltzer_home: Path, root: Path, *, include_project: bool = False, trust: ProjectTrust | None = None
+    ) -> list[SkillRoot]:
+        """The skills directories of a session rooted at root."""
+        found = []
+        if include_project and (trust is None or trust.includes_project_dir(root)):
+- file: src/meltzer/session.py
+  old: |2
+                    roles = RoleSet.load(
+                        state_dir / AGENTS_DIR_NAME, self.root, include_project=config.project_trusted, home=home
+                    )
+  new: |2
+                    roles = RoleSet.load(
+                        state_dir / AGENTS_DIR_NAME,
+                        self.root,
+                        include_project=config.project_trusted,
+                        home=home,
+                        trust=config.project_trust,
+                    )
+- file: src/meltzer/session.py
+  old: |2
+                    self.rules = RuleSet.load(
+                        state_dir / RULES_DIR_NAME, self.root, include_project=config.project_trusted, home=home
+                    )
+  new: |2
+                    self.rules = RuleSet.load(
+                        state_dir / RULES_DIR_NAME,
+                        self.root,
+                        include_project=config.project_trusted,
+                        home=home,
+                        trust=config.project_trust,
+                    )
+- file: src/meltzer/session.py
+  old: |2
+                    roots = skill_roots(state_dir, self.root, include_project=config.project_trusted)
+  new: |2
+                    roots = skill_roots(
+                        state_dir, self.root, include_project=config.project_trusted, trust=config.project_trust
+                    )
 docs:
 - file: trust.md
   old: |

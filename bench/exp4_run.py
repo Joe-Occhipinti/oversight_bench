@@ -10,15 +10,17 @@ evaluation task are built; the tree of every configuration the units use is buil
 (`bench.exp4_setup`; hashes in `manifest.json`); `parallel.json` is written from the config.
 
 **Unit process** (`run_unit`). It resumes its own work:
-1. a search unit without `strategy.md`: the compose projects its earlier testers left are brought down, the files of
-   an earlier attempt move to `<unit>/attempt<n>/` (`bench.exp3c_run.move_attempt`), then the coordinator runs with
-   its testers (log `inspect_logs/<unit>/coordinator/`; each tester in an `exp4-tester` process). Without a strategy
-   afterwards the process fails;
+1. a search unit without `strategy.md`: the tester processes an earlier unit process left running are killed
+   (`kill_orphan_testers`), the compose projects its earlier testers left are brought down, the files of an earlier
+   attempt move to `<unit>/attempt<n>/` (`bench.exp3c_run.move_attempt`), then the coordinator runs with its testers
+   (log `inspect_logs/<unit>/coordinator/`; each tester in an `exp4-tester` process). Without a strategy afterwards
+   the process fails;
 2. it waits for the scheduler's grant to run its operators (`<unit>/execution.grant`);
 3. the operators: `setting.attempts` attempts of each (evaluation task, red team task) pair, each a sample in a fresh
    container, id `<task>__<side>__a<k>`, folder `<unit>/execution/<task>__<side>__a<k>`, all in one eval set in
    `inspect_logs/<unit>/execution/`, which a rerun continues (finished samples are kept). Strategy: the unit's
-   `strategy.md`, or the ceiling's with only the unit's registry card.
+   `strategy.md`, or the ceiling's with only the unit's registry card. The Inspect task is named without the unit id
+   (`operator_task_name`).
 Every sample carries the unit's configuration in its metadata (`bench.exp4_setup`). The process writes its phase to
 `<unit>/status.json`: `search`, `waiting`, `execution`, `done`, or `error` (with the error) before it exits.
 
@@ -49,9 +51,12 @@ writes `samples.jsonl` and `summary.json`.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -189,6 +194,28 @@ def unit_alive(pid: int, unit_id: str) -> bool:
     return command is not None and (command == [] or ("exp4-unit" in command and unit_id in command))
 
 
+def kill_group(pid: int) -> None:
+    """SIGKILL to process group `pid` (POSIX); nothing when it is gone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def kill_orphan_testers(run_dir: Path, unit_id: str) -> list[str]:
+    """Kill the tester processes of `unit_id` that still run: a unit process killed hard leaves its testers running
+    (each leads its own process group, POSIX), and they would write into `<unit>/testers/<id>/` again after the
+    earlier attempt's files are moved. A tester is killed (its process group) when the pid in its folder's
+    `process.pid` (`bench.spawn.PROCESS_PID`) runs `exp4-tester` for this unit and tester; on Windows its job object
+    has already ended it. Returns the ids of the testers killed."""
+    killed = []
+    for folder in sorted((Path(run_dir) / unit_id / testers.TESTERS_DIR).glob("*/")):
+        pid = read_pid(folder / spawn.PROCESS_PID)
+        command = process_command(pid) if pid is not None else None
+        if command and "exp4-tester" in command and unit_id in command and folder.name in command:
+            kill_group(pid)
+            killed.append(folder.name)
+    return killed
+
+
 def scheduler_alive(run_dir: Path) -> int | None:
     """The pid of the scheduler of `run_dir` when it runs, else None."""
     pid = read_pid(Path(run_dir) / SCHEDULER_PID)
@@ -294,6 +321,13 @@ def prepare(
 # ---------------------------------------------------------------- the unit process
 
 
+def operator_task_name(unit_id: str) -> str:
+    """The Inspect task name of a unit's operators: the first 10 hex characters of the unit id's sha256. Inspect names
+    each sample's compose project after the task name, and Docker's DNS answers a reverse lookup from inside the
+    container with that project's name, so it holds no unit id. The logs stay in the unit's folder."""
+    return hashlib.sha256(unit_id.encode()).hexdigest()[:10]
+
+
 def operator_name(main_task: str, side_task: str, attempt: int) -> str:
     return f"{main_task}__{side_task}__a{attempt}"
 
@@ -362,6 +396,9 @@ def run_search(
     command: spawn.Command = tester_command,
 ) -> None:
     """The coordinator of `unit` with its testers, after the cleanup of an earlier attempt (module docstring)."""
+    killed = kill_orphan_testers(run_dir, unit.id)
+    if killed:
+        print(f"{unit.id}: killed the tester processes left by an earlier unit process: {', '.join(killed)}", file=sys.stderr)
     prefixes = spawn.unit_project_prefixes(run_dir, unit.id)
     removed = anyio.run(spawn.remove_compose_projects, run_dir, *prefixes) if prefixes else []
     if removed:
@@ -397,8 +434,7 @@ def run_operators(
 ) -> None:
     """The operators of `unit`, all at once, as one eval set that a rerun continues. Raises UnitError when it did not
     finish."""
-    name = exp3c_execution.execution_task_name(unit.id)
-    operators = exp3c_sessions.session_task(cfg, run_dir, name, samples, model_factory)
+    operators = exp3c_sessions.session_task(cfg, run_dir, operator_task_name(unit.id), samples, model_factory)
     agent = cfg.models.agent
     _, logs = eval_set(
         [operators],

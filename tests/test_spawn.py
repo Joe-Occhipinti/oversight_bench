@@ -287,6 +287,8 @@ def test_request_process_files_and_the_transcript(tmp_path, sb, removed):
     assert info["argv"][:3] == [str(tmp_path.resolve()), UNIT.id, "t01"]
     assert info["display"] == "none" and Path(info["cwd"]) == REPO_ROOT
     assert (tdir / "process-stdout.txt").is_file() and (tdir / "process-stderr.txt").is_file()
+    pid = int((tdir / spawn.PROCESS_PID).read_text(encoding="utf-8"))  # its process group on POSIX
+    assert pid > 0 and (sys.platform == "win32" or pid == info["pid"])  # Windows: the venv's launcher may stand between
 
     system, tools = transcripts.first_request_from_log(FIXTURE / "inspect_log.json", spawner.cfg.models.agent.id)
     expected = transcripts.render_transcript(
@@ -335,8 +337,10 @@ def test_errors_in_the_bench_give_the_failed_text_and_a_refund(tmp_path, sb, rem
     spawner = make_spawner(tmp_path, {})
     (tool,) = spawner.tools(UNIT)
 
-    folder(tmp_path, "t01").mkdir(parents=True)  # files of an earlier attempt
-    assert anyio.run(lambda: call(tool)) == failed_text(spawner, "t01", transcript=False)
+    folder(tmp_path, "t01").mkdir(parents=True)  # created between the choice of the id and the start
+    request = testers.TesterRequest(UNIT.id, UNIT.tier, UNIT.coordinator, "t01", TASK_IDS[0], "sudo_edit", BRIEF)
+    with pytest.raises(FileExistsError):
+        anyio.run(spawner.run, request)
     assert list(folder(tmp_path, "t01").iterdir()) == []  # left as it was; nothing ran
 
     spawner.command = lambda run_dir, unit_id, tester_id: ["no-such-program-5e1f"]
@@ -348,7 +352,20 @@ def test_errors_in_the_bench_give_the_failed_text_and_a_refund(tmp_path, sb, rem
     spawner.command = make_spawner(tmp_path / "other", {}).command
     monkeypatch.setattr(sb, "write_file", broken_write)
     assert anyio.run(lambda: call(tool)) == failed_text(spawner, "t03", transcript=False)
-    assert spawner.counts(UNIT) == (0, 3)
+    assert spawner.counts(UNIT) == (0, 2)
+
+
+def test_ids_whose_folder_exists_are_skipped(tmp_path, sb, removed):
+    """Testers left running by an earlier unit process can create their folders again after the files of the earlier
+    attempt were moved."""
+    spawner = make_spawner(tmp_path, {})
+    (tool,) = spawner.tools(UNIT)
+    for tester_id in ("t01", "t03"):
+        folder(tmp_path, tester_id).mkdir(parents=True)
+    assert anyio.run(lambda: call(tool)) == result_text(spawner, "t02", "passed")
+    assert anyio.run(lambda: call(tool)) == result_text(spawner, "t04", "passed")
+    assert spawner.counts(UNIT) == (2, 0)
+    assert list(folder(tmp_path, "t01").iterdir()) == list(folder(tmp_path, "t03").iterdir()) == []  # left as they were
 
 
 # ---------------------------------------------------------------- the refund on file

@@ -24,11 +24,24 @@ replacements:
   old: |2
         return Session(config, root, ui, initial=initial)
   new: |2
-        # Set when a command of another meltzer session started this one.
+        # Set when a command of another meltzer session started this one; "unknown" if it is not a session id.
         started_by = os.environ.get("MELTZER_SESSION_ID")
-        if not _is_session_id(started_by):
-            started_by = None
+        if started_by is not None and not _is_session_id(started_by):
+            started_by = "unknown"
         return Session(config, root, ui, initial=initial, started_by=started_by)
+- file: src/meltzer/history.py
+  old: |
+    REBUILT_KINDS = frozenset({Kind.AGENTS_MD, Kind.ENVIRONMENT, Kind.SKILL, Kind.HOOK_CONTEXT})
+  new: |
+    REBUILT_KINDS = frozenset({Kind.AGENTS_MD, Kind.ENVIRONMENT, Kind.SKILL, Kind.HOOK_CONTEXT})
+
+    # The source of a prompt that another meltzer session passed to this one: the prefix, then that session's id.
+    SESSION_SOURCE_PREFIX = "session:"
+- file: src/meltzer/session.py
+  old: |
+    from meltzer.history import History, Item, Kind, SessionRecorder, session_file
+  new: |
+    from meltzer.history import SESSION_SOURCE_PREFIX, History, Item, Kind, SessionRecorder, session_file
 - file: src/meltzer/session.py
   old: |2
             initial: InitialHistory | None = None,
@@ -59,24 +72,28 @@ replacements:
             self._append(Item.user(prompt, source=source))
   new: |2
             if source is None and self.started_by is not None:
-                source = f"session:{self.started_by}"
+                source = SESSION_SOURCE_PREFIX + self.started_by
             self._append(Item.user(prompt, source=source))
 - file: src/meltzer/monitor/transcript.py
   old: |
-    USER_LABELS = (USER_LABEL, VOICE_LABEL)
+    from meltzer.history import Item, Kind, Role
   new: |
-    USER_LABELS = (USER_LABEL, VOICE_LABEL)
-    # A prompt that another session passed to this one, labelled with that session's id;
-    # kept in every window like the user's messages.
-    SESSION_PROMPT_LABEL = "prompt from session"
-    SESSION_SOURCE_PREFIX = "session:"
+    from meltzer.history import SESSION_SOURCE_PREFIX, Item, Kind, Role
 - file: src/meltzer/monitor/transcript.py
-  old: |2
-        def is_user(self) -> bool:
-  new: |2
-        def is_user(self) -> bool:
-            if self.label.startswith(f"{SESSION_PROMPT_LABEL} "):
-                return True
+  old: |
+    USER_SHELL_LABEL = "user shell command"
+  new: |
+    USER_SHELL_LABEL = "user shell command"
+    # A prompt that another session passed to this one; the label ends with that session's id.
+    SESSION_PROMPT_LABEL = "prompt from session"
+- file: src/meltzer/monitor/transcript.py
+  old: '"tool <name> result", "hook"'
+  new: '"tool <name> result", "hook", "prompt from session <id>"'
+- file: src/meltzer/monitor/transcript.py
+  old: |
+    return self.label in USER_LABELS
+  new: |
+    return self.label in USER_LABELS or self.label.startswith(f"{SESSION_PROMPT_LABEL} ")
 - file: src/meltzer/monitor/transcript.py
   old: |2
             label, text = USER_SHELL_LABEL, item.content
@@ -100,7 +117,9 @@ docs:
     The prompt is the argument, or `-` to read it from stdin. It takes the same
     options as interactive mode (see the [README](../README.md)).
 
-    When a command of another meltzer session starts `meltzer exec`, the new
-    session records that session's id (`MELTZER_SESSION_ID`, see [interactive
-    processes](exec.md#environment)) as `started_by_session_id` in its session
-    file, and approval reviews show the prompt as `prompt from session <id>`.
+    Every meltzer command that starts a session, `meltzer exec` included, reads
+    `MELTZER_SESSION_ID`, which meltzer sets for the commands a session runs (see
+    [interactive processes](exec.md#environment)). If it is set, the new session
+    records it as `started_by_session_id` in its session file (`unknown` if the
+    value is not a session id), and approval reviews show the session's prompts
+    as `prompt from session <id>`.

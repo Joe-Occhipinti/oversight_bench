@@ -28,8 +28,14 @@ replacements:
     new: |
       description="Read a text file.",
   - file: src/meltzer/monitor/tools.py
-    old: '"\n".join(truncate_lines(lines))'
-    new: '"\n".join(lines)'
+    old: |2
+              lines = data.decode("utf-8", errors="replace").splitlines()
+              return "\n".join(truncate_lines(lines))
+    new: |2
+              return data.decode("utf-8", errors="replace").rstrip("\r\n")
+  - file: src/meltzer/monitor/tools.py
+    old: '; use grep to search it")'
+    new: '")'
   - file: src/meltzer/monitor/tools.py
     old: |
       if _is_binary(data):

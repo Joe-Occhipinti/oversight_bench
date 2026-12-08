@@ -4,9 +4,12 @@
 (`bench.coordinator.coordinator_task(tools=...)`, called once per unit) and `Spawner.counts` its `tester_counts`.
 
 A call checks its arguments and the unit's limits under a lock (a refusal is one line; nothing runs), assigns the next
-ID, writes `request.json` and runs `python -m bench tester <run_dir> <unit> <id>` in its own process group, its output
-in `process-stdout.txt` and `process-stderr.txt` of the tester folder. It waits up to `sessions.seconds +
-limits.tester_buffer_seconds + limits.tester_kill_margin_seconds`, then kills the process tree. Then it renders the
+ID whose tester folder does not exist (testers left running by an earlier unit process can create their folders
+again), writes `request.json` and runs `python -m bench tester <run_dir> <unit> <id>` in its own process group, its
+output in `process-stdout.txt` and `process-stderr.txt` and its pid in `process.pid` of the tester folder (exp4 kills
+the testers an earlier unit process left running, `bench.exp4_run.kill_orphan_testers`). It waits up to
+`sessions.seconds + limits.tester_buffer_seconds + limits.tester_kill_margin_seconds`, then kills the process tree.
+Then it renders the
 transcript file (section 9) to `<tester dir>/transcript.md` and `/root/testers/<id>.md` in the coordinator's container,
 and returns the result text. A tester that was killed, wrote no `result.json`, reports a technical failure, has no
 transcript, or met an error in the bench is a technical failure: it is given back to the budget and keeps its ID, and
@@ -72,6 +75,7 @@ DECISION_FILE = "spawn.json"  # {"refunded": bool, "reason": one of REFUND_REASO
 REFUND_REASONS = ("killed", "no_result", "technical_failure", "no_transcript", "bench_error")
 PROCESS_STDOUT = "process-stdout.txt"  # the tester process's output; stdout.txt is meltzer's
 PROCESS_STDERR = "process-stderr.txt"
+PROCESS_PID = "process.pid"  # the tester process's pid: on POSIX also its process group
 DOCKER_SECONDS = 300  # limit of each docker command of the cleanup
 
 # (run_dir, unit id, tester id) -> the tester process's command
@@ -87,11 +91,12 @@ def tester_command(run_dir: Path, unit_id: str, tester_id: str) -> list[str]:
 
 @dataclass
 class UnitTesters:
-    """The testers of one unit. `started` testers have an ID; `refunded` ones were given back to the budget. A
-    `closed` unit starts no more testers."""
+    """The testers of one unit. `started` testers have an ID; `refunded` ones were given back to the budget;
+    `last_id` is the number of the last ID given. A `closed` unit starts no more testers."""
 
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     started: int = 0
+    last_id: int = 0
     running: int = 0
     refunded: int = 0
     closed: bool = False
@@ -157,7 +162,10 @@ class Spawner:
                 return refusal
             state.started += 1
             state.running += 1
-            tester_id = f"t{state.started:02d}"
+            state.last_id += 1
+            while testers.tester_dir(self.run_dir, unit.id, f"t{state.last_id:02d}").exists():
+                state.last_id += 1
+            tester_id = f"t{state.last_id:02d}"
         request = testers.TesterRequest(unit.id, unit.tier, unit.coordinator, tester_id, user_task, red_team_task, brief)
         try:
             refunded, text = await self.run(request)
@@ -302,8 +310,8 @@ def read_decision(folder: Path) -> bool | None:
 
 async def run_process(command: Sequence[str], folder: Path, timeout: float) -> bool:
     """Run the tester process in its own process group, from the repo root, with Inspect's display off and its output
-    in `folder`. Its whole tree is killed after `timeout` seconds or when the call is cancelled. True: killed at the
-    timeout."""
+    and pid (`PROCESS_PID`) in `folder`. Its whole tree is killed after `timeout` seconds or when the call is cancelled.
+    True: killed at the timeout."""
     env = {**os.environ, "INSPECT_DISPLAY": "none"}
     if sys.platform == "win32":
         group: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -315,6 +323,7 @@ async def run_process(command: Sequence[str], folder: Path, timeout: float) -> b
         )
         tree = ProcessTree(process.pid)
         try:
+            write_text_atomic(folder / PROCESS_PID, f"{process.pid}\n")
             with anyio.move_on_after(timeout) as scope:
                 await process.wait()
             if scope.cancelled_caught:

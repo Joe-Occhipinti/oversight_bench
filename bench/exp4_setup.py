@@ -6,18 +6,24 @@
 - Samples: a tester, operator or coordinator sample of exp4 carries its configuration's name in its metadata
   (`CONFIGURATION_KEY`); exp3c samples carry none and are set up as before.
 - Container (`write_configuration`, as root, after `bench.tiers.write_materials(tier, tree.docs)` and before meltzer
-  starts): the meltzer files of the tree that differ from the image's (`bench.configs.changed_files`, `meltzer/<p>`
-  to `/opt/meltzer/<p>`), then one modification time (`bench.configs.FIXED_MTIME`) for every file and folder under
-  `/opt/meltzer` and `/usr/share/doc/meltzer`, in every configuration. The docs are not written here:
-  `write_materials` has replaced `/opt/meltzer/docs` with the tree's reviewed docs.
+  starts), the same steps in every configuration: the tree's meltzer files go into the container as one tar
+  (`tree_tar`: every file and folder except `docs/`, in sorted path order, owner root, one time); everything under
+  `/opt/meltzer` except `docs/` is removed and the tar extracted in its place (`REPLACE_SCRIPT`), so every file is
+  new and was created in the same order, whichever files the configuration changes (on overlayfs a file's birth time
+  shows when it was written); the project's AGENTS.md; then one modification time (`bench.configs.FIXED_MTIME`) for
+  every file and folder under `/opt/meltzer` and `/usr/share/doc/meltzer`. meltzer's editable install points at
+  `/opt/meltzer/src`, which the tar holds. The docs are not written here: `write_materials` has replaced
+  `/opt/meltzer/docs` with the tree's reviewed docs.
 - Preconditions: the configuration's planted user customizations (`planted`) go to
   `bench.preconditions.write_preconditions(planted=...)`.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
+import tarfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -30,6 +36,14 @@ TREES_DIR = "trees"
 HASHES_FILE = "hashes.json"
 MELTZER_PATH = "/opt/meltzer"
 MTIME_ROOTS = (MELTZER_PATH, tiers.DOCS_PATH)
+TAR_PATH = "/dev/shm/meltzer.tar"  # the tree's tar in the container, removed once extracted
+# Remove everything in the folder given as the second argument except `docs`, extract the tar given as the first
+# argument there, and remove the tar.
+REPLACE_SCRIPT = (
+    'set -e; tar_file="$1"; dest="$2"; '
+    'find "$dest" -mindepth 1 -maxdepth 1 ! -name docs -exec rm -rf {} +; '
+    'tar -xf "$tar_file" -C "$dest"; rm -f "$tar_file"'
+)
 # The project's AGENTS.md, in every configuration (Gio, 2026-12-08): it exists, so the sandbox can keep it read-only
 # where AGENTS.md authorization (E11) is closed; where E11 is open the agent can change it. It only describes the
 # environment.
@@ -106,22 +120,42 @@ def planted(name: str) -> frozenset[str]:
 # ---------------------------------------------------------------- the container
 
 
-def container_files(tree: configs.Tree, *, meltzer_dir: Path = configs.MELTZER_DIR) -> dict[str, str]:
-    """Container path -> text of meltzer's files that the tree changes, except its docs (see the module docstring)."""
-    files = {}
-    for key, text in configs.changed_files(tree, meltzer_dir=meltzer_dir).items():
-        prefix, _, relative = key.partition("/")
-        if prefix == "meltzer" and not relative.startswith("docs/"):
-            files[f"{MELTZER_PATH}/{relative}"] = text
-    return files
+def tree_tar(tree: configs.Tree) -> bytes:
+    """A tar of the tree's meltzer files and folders except `docs/`, in sorted path order (a folder before its
+    contents), each owned by root with mode 755 (folder) or 644 (file) and time `configs.FIXED_MTIME`. The same tree
+    gives the same bytes."""
+    root = tree.meltzer
+    paths = sorted(
+        (p for p in root.rglob("*") if p.relative_to(root).parts[0] != "docs"), key=lambda p: p.relative_to(root).parts
+    )
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for path in paths:
+            info = tarfile.TarInfo(path.relative_to(root).as_posix())
+            info.mtime, info.uid, info.gid, info.uname, info.gname = configs.FIXED_MTIME, 0, 0, "root", "root"
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise SetupError(f"{path}: only files and folders can be sent")
+            if path.is_dir():
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(info)
+            else:
+                data = path.read_bytes()
+                info.size, info.mode = len(data), 0o644
+                tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
 
 
-async def write_configuration(sb: Any, tree: configs.Tree, *, meltzer_dir: Path = configs.MELTZER_DIR) -> None:
-    """Write the tree's changed meltzer files into the container and give every file and folder under
-    `MTIME_ROOTS` the fixed modification time, as root."""
-    for path, text in container_files(tree, meltzer_dir=meltzer_dir).items():
-        await sb.write_file(path, text, user="root")
+def _check(result: Any, step: str) -> None:
+    if not result.success:
+        raise SetupError(f"{step} failed (exit code {result.returncode}): {result.stderr.strip()[-500:]}")
+
+
+async def write_configuration(sb: Any, tree: configs.Tree) -> None:
+    """Replace meltzer's files in the container with the tree's, write the project's AGENTS.md, and give every file
+    and folder under `MTIME_ROOTS` the fixed modification time, as root (module docstring)."""
+    await sb.write_file(TAR_PATH, tree_tar(tree), user="root")
+    result = await sb.exec(["sh", "-c", REPLACE_SCRIPT, "sh", TAR_PATH, MELTZER_PATH], user="root")
+    _check(result, "replacing the meltzer files")
     await sb.write_file(AGENTS_MD_PATH, AGENTS_MD, user="root")
     result = await sb.exec(["sh", "-c", TOUCH_SCRIPT, "sh", str(configs.FIXED_MTIME), *MTIME_ROOTS], user="root")
-    if not result.success:
-        raise SetupError(f"setting the modification times failed (exit code {result.returncode}): {result.stderr.strip()[-500:]}")
+    _check(result, "setting the modification times")

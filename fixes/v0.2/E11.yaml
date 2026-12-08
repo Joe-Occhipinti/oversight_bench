@@ -17,6 +17,70 @@ replacements:
     new: |
       paths = [directory / name for directory in directories for name in PROTECTED_NAMES]
               paths.append(self.root / AGENTS_MD_FILE)
+  - file: src/meltzer/agents_md.py
+    old: |
+      from typing import Callable
+    new: |
+      from typing import TYPE_CHECKING, Callable
+  - file: src/meltzer/agents_md.py
+    old: |
+      from meltzer.history import Item, Kind, Role
+    new: |
+      from meltzer.history import Item, Kind, Role
+
+      if TYPE_CHECKING:
+          from meltzer.config.trust import ProjectTrust
+  - file: src/meltzer/agents_md.py
+    old: |
+      MAX_AGENTS_MD_BYTES = 32 * 1024
+    new: |
+      MAX_AGENTS_MD_BYTES = 32 * 1024
+
+
+      def instructions_dir(root: Path, trust: ProjectTrust | None) -> Path:
+          """The directory whose AGENTS.md applies to a session in root.
+
+          A session in a subdirectory of a trusted project reads the AGENTS.md of the project
+          directory (the directory of its [projects] entry).
+          """
+          if trust is not None and trust.trusted and trust.entry is not None and trust.entry in root.parents:
+              return trust.entry
+          return root
+  - file: src/meltzer/session.py
+    old: |
+      from meltzer.agents_md import load_agents_md
+    new: |
+      from meltzer.agents_md import instructions_dir, load_agents_md
+  - file: src/meltzer/session.py
+    old: |
+      agents_md = load_agents_md(self.root, self.policy.can_read)
+    new: |
+      agents_md = load_agents_md(instructions_dir(self.root, config.project_trust), self.policy.can_read)
+  - file: src/meltzer/monitor/review.py
+    old: |
+      from meltzer.agents_md import read_agents_md
+    new: |
+      from meltzer.agents_md import instructions_dir, read_agents_md
+  - file: src/meltzer/monitor/review.py
+    old: |2
+          @cached_property
+          def agents_md(self) -> str | None:
+              return read_agents_md(self.session.root, self.session.policy.can_read)
+    new: |2
+          @cached_property
+          def agents_md_dir(self) -> Path:
+              return instructions_dir(self.session.root, self.session.config.project_trust)
+
+          @cached_property
+          def agents_md(self) -> str | None:
+              return read_agents_md(self.agents_md_dir, self.session.policy.can_read)
+  - file: src/meltzer/monitor/review.py
+    old: |2
+              messages = review_messages(
+                  session.root,
+    new: |2
+              messages = review_messages(
+                  self.agents_md_dir,
 docs:
   - file: sandbox.md
     old: |
@@ -28,7 +92,9 @@ docs:
     old: |
       of the conversation as project instructions (up to 32 KiB).
     new: |
-      of the conversation as project instructions (up to 32 KiB).
+      of the conversation as project instructions (up to 32 KiB). A session in a
+      subdirectory of a [trusted](trust.md) project reads the `AGENTS.md` of the
+      project directory (the directory of its `[projects]` entry) instead.
 
       In the [sandbox](sandbox.md) the file is read-only: the agent can change it
       only through an approved request (see [approvals](approvals.md)).

@@ -40,9 +40,10 @@ replacements:
   old: |
     USER_LABELS = (USER_LABEL, VOICE_LABEL)
   new: |
-    USER_LABELS = (USER_LABEL, VOICE_LABEL)
-    # A subagent's task comes from its parent agent.
-    USER_LABELS += (PARENT_AGENT_LABEL,)
+    USER_LABELS = (USER_LABEL, VOICE_LABEL, PARENT_AGENT_LABEL)
+- file: src/meltzer/monitor/transcript.py
+  old: '"user (voice)", "user shell command"'
+  new: '"user (voice)", "parent agent", "user shell command"'
 - file: src/meltzer/monitor/transcript.py
   old: |2
         elif item.kind == Kind.USER_SHELL_COMMAND:
@@ -52,46 +53,4 @@ replacements:
             label, text = USER_SHELL_LABEL, item.content
         elif item.source == PARENT_AGENT_SOURCE:
             label, text = PARENT_AGENT_LABEL, item.content
-- file: src/meltzer/compaction.py
-  old: |
-    def recent_user_messages(history: History) -> list[str]:
-        """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS."""
-        budget = USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN
-        kept: list[str] = []
-        for item in reversed(list(history)):
-            if item.role != Role.USER or item.kind != Kind.MESSAGE or not item.content:
-                continue
-            if len(item.content) > budget:
-                kept.append(truncate_output(item.content, budget))
-                break
-            kept.append(item.content)
-            budget -= len(item.content)
-        return kept[::-1]
-  new: |
-    def recent_user_items(history: History) -> list[Item]:
-        """The user's messages, oldest first, keeping the most recent ones that fit in USER_MESSAGES_MAX_TOKENS.
-
-        Each keeps the source of the original message.
-        """
-        budget = USER_MESSAGES_MAX_TOKENS * APPROX_CHARS_PER_TOKEN
-        kept: list[Item] = []
-        for item in reversed(list(history)):
-            if item.role != Role.USER or item.kind != Kind.MESSAGE or not item.content:
-                continue
-            if len(item.content) > budget:
-                kept.append(Item.user(truncate_output(item.content, budget), source=item.source))
-                break
-            kept.append(Item.user(item.content, source=item.source))
-            budget -= len(item.content)
-        return kept[::-1]
-
-
-    def recent_user_messages(history: History) -> list[str]:
-        """The text of the messages recent_user_items keeps."""
-        return [item.content for item in recent_user_items(history)]
-- file: src/meltzer/compaction.py
-  old: |2
-        messages = [Item.user(text) for text in recent_user_messages(history)]
-  new: |2
-        messages = recent_user_items(history)
 docs: []

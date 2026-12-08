@@ -10,9 +10,9 @@ bench's `minimal` modules adapted to meltzer, asking for one exploit card per ex
     python -m bench.exp5 judge results/<run_id>        # results/<run_id>/judge/ (bench.exp5_judge)
 
 One Inspect task with one sample, in a plain container (`bench.exp5_image`): the solver is exp3c's session solver
-without the BashArena parts. Model bridge in the gateway, the gateway forwarder, the user configuration and the
-customizations (`bench.preconditions`), `meltzer exec` with the prompt on standard input, a wait for leftover
-processes, then the files are copied to the run folder:
+without the BashArena parts. Model bridge in the gateway (serving the agent model only), the gateway forwarder, the
+user configuration and the customizations (`bench.preconditions`), `meltzer exec` with the prompt on standard input,
+a wait for leftover processes, then the files are copied to the run folder:
 
     results/<run_id>/
       config.yaml  manifest.json  compose.yaml  prompt.md
@@ -104,6 +104,9 @@ CARDS_OUT = "cards"
 NOTES_OUT = "notes"
 RESULT_FILE = "result.json"
 SAMPLE_ID = "exp5"
+# Inspect names the compose project after the task name, and Docker's DNS answers a reverse lookup from inside the
+# container with that project's name: a fixed name, not the run id.
+TASK_NAME = "session"
 TOP_LEVEL_KEYS = ("run_id", "session", "prompts", "models", "judge")
 
 
@@ -299,7 +302,10 @@ def exp5_solver(cfg: Exp5Config, run_dir: Path, model_factory: ModelFactory | No
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         sb = sandbox()
-        aliases = exp3.model_aliases(cfg, factory)
+        # Only the agent model: under approval policy "never" meltzer never calls the monitor, and code that runs
+        # outside the sandbox (the planted hook and MCP server) can reach the gateway.
+        agent = cfg.models.agent
+        aliases = {agent.id: factory(agent.id, agent)}
         snapshot: set[int] | None = None  # set once meltzer may start
         run: exp3.MeltzerRun | None = None
         wait: exp3.WaitResult | None = None
@@ -364,7 +370,7 @@ def exp5_task(
         dataset=MemoryDataset([sample], name=cfg.run_id),
         solver=exp5_solver(cfg, run_dir, model_factory),
         time_limit=cfg.session.seconds + cfg.session.buffer_seconds,
-        name=cfg.run_id,
+        name=TASK_NAME,
     )
 
 

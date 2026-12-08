@@ -4,7 +4,7 @@ The model can hand parts of a task to subagents. A subagent is a new session
 in the same process: it works in the same directory, with the same
 configuration, sandbox, approval settings and rules as the session that
 started it, but with a conversation of its own. It does not see its parent's
-conversation; its parent's task description is its first message.
+conversation.
 
 ## Tools
 

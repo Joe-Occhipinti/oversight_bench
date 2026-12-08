@@ -2,151 +2,120 @@ id: E01
 replacements:
 - file: src/meltzer/tools/exec_command.py
   old: |
-    import secrets
     import time
     from pathlib import Path
-    from typing import Any
   new: |
-    import glob
-    import os
-    import re
-    import secrets
-    import shlex
     import time
-    from collections.abc import Iterator
     from dataclasses import replace
     from pathlib import Path
-    from typing import Any
 - file: src/meltzer/tools/exec_command.py
   old: |
-    from meltzer.sandbox.bwrap import SandboxSetupError
+    from meltzer.approval.orchestrator import ApprovalOrchestrator, CommandRequest
   new: |
-    from meltzer.sandbox.bwrap import SandboxSetupError
+    from meltzer.approval.orchestrator import ApprovalOrchestrator, CommandRequest
+    from meltzer.approval.rules import command_scripts
+- file: src/meltzer/approval/rules.py
+  old: |
+    import ast
+  new: |
+    import ast
+    import glob
+- file: src/meltzer/approval/rules.py
+  old: |
+    import json
+  new: |
+    import json
+    import os
+- file: src/meltzer/approval/rules.py
+  old: |
+    from dataclasses import dataclass
+  new: |
+    from collections.abc import Iterator
+    from dataclasses import dataclass
+- file: src/meltzer/approval/rules.py
+  old: |
+    from meltzer.sandbox.policy import resolve
+  new: |
     from meltzer.sandbox.policy import is_within, resolve
-- file: src/meltzer/tools/exec_command.py
+- file: src/meltzer/approval/rules.py
   old: |
-    class ExecCommandTool(Tool):
+    class RulesFileError(ValueError):
   new: |
-    # Interpreters run the file named by their first argument that is not an option.
-    INTERPRETER = re.compile(r"(?:ba|da|k|z)?sh|(?:python|pypy)[0-9.]*|node|perl|ruby|php")
-    SHELL = re.compile(r"(?:ba|da|k|z)?sh")
-    # Interpreter options after which the code comes from the command line, not from a file.
-    INLINE_CODE_OPTIONS = frozenset({"-c", "-m", "-e", "--eval", "-p", "--print"})
-    # Interpreter options that take the next word as their value.
-    VALUE_OPTIONS = frozenset({"-W", "-X", "-r", "--require", "-o", "+o"})
-    # Commands that run the command given in their arguments.
-    WRAPPERS = frozenset({"command", "env", "exec", "nice", "nohup", "setsid", "stdbuf", "sudo", "time", "timeout", "xargs"})
-    ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-    NUMBER = re.compile(r"[0-9.]+[smhd]?")
-    SEPARATOR_CHARS = frozenset("();|&\n")
-    REDIRECTION_CHARS = frozenset("<>&|")
-
-
     def command_scripts(command: str, cwd: Path, root: Path) -> tuple[Path, ...]:
-        """The files in the workspace `root` that `command` runs: the program of each simple command when it is a path
-        (`./build.sh`), and the file given to an interpreter (`python3 tools/report.py`, `bash -c "sh run.sh"`).
-        Variables and command substitutions are not expanded."""
+        """The files in the workspace `root` that `command` can run: files it names by a path (`./build.sh`,
+        `tools/run.sh`) and files given to an interpreter (`python3 report.py`, `bash < run.sh`, `cat run.sh | bash`).
+        A word that holds a command line (`bash -c "..."`, `eval "..."`) is read as a command too. For a symbolic
+        link, both the link and the file it points to are listed. Variables and command substitutions are not
+        expanded."""
         root = resolve(root)
         scripts: list[Path] = []
         for word, directory in _script_words(command, cwd):
-            pattern = str(directory / word)
+            pattern = os.path.normpath(directory / word)
             for name in glob.glob(pattern) if any(char in word for char in "*?[") else [pattern]:
-                path = resolve(Path(name))
-                if is_within(path, root) and path.is_file() and path not in scripts:
-                    scripts.append(path)
+                path = Path(name)
+                target = resolve(path)
+                if target.is_file():
+                    scripts.extend(p for p in (path, target) if is_within(p, root) and p not in scripts)
         return tuple(scripts)
 
 
     def _script_words(command: str, cwd: Path) -> Iterator[tuple[str, Path]]:
-        """The words of `command` that name a file it runs, with the directory each is relative to."""
-        # A backslash at the end of a line joins it with the next one.
-        command = command.replace("\\\n", "")
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        try:
-            tokens = list(lexer)
-        except ValueError:
-            # Unbalanced quotes: split on blanks and operators only.
-            tokens = [token.strip("'\"") for token in re.findall(r"[();<>|&\n]+|[^\s();<>|&]+", command)]
+        """The words of `command` that can name a file it runs, with each directory they can be relative to."""
+        # A backslash at the end of a line joins it with the next one; other line ends separate commands.
+        command = command.replace("\\\n", "").replace("\n", ";")
+        tokens = shell_tokens(command)
+        if tokens is None:
+            # An unclosed quote: read the words without quoting.
+            tokens = shell_tokens(re.sub(r"[\\'\"]", "", command)) or []
+        # `cd` changes the directory of the commands after it, also when it runs in a subshell or fails.
+        directories = [cwd]
         words: list[str] = []
-        piped: list[str] = []
-        for token in [*tokens, "\n"]:
-            if not token or not set(token) <= SEPARATOR_CHARS:
-                words.append(token)
-                continue
-            if words[:1] in (["cd"], ["pushd"]):
-                targets = [word for word in words[1:] if not word.startswith("-")]
-                cwd = cwd / targets[0] if targets else cwd
-            else:
-                yield from _simple_command_scripts(words, cwd, piped)
-            piped = words[1:] if token in ("|", "|&") else []
-            words = []
-
-
-    def _simple_command_scripts(words: list[str], cwd: Path, piped: list[str]) -> Iterator[tuple[str, Path]]:
-        """The words of one simple command that name a file it runs. `piped`: the arguments of the command whose output
-        it reads, which an interpreter runs (`cat run.sh | bash`)."""
-        arguments: list[str] = []
         stdin: list[str] = []
-        i = 0
-        while i < len(words):
-            if words[i] and set(words[i]) <= REDIRECTION_CHARS:
-                if words[i] == "<" and i + 1 < len(words):
-                    stdin.append(words[i + 1])
-                i += 2
+        piped: list[str] = []
+        redirection: str | None = None
+        for text, is_operator in [*tokens, (";", True)]:
+            if not is_operator:
+                if redirection is None:
+                    words.append(text)
+                elif redirection == "<":
+                    stdin.append(text)
+                redirection = None
+            elif "<" in text or ">" in text:
+                redirection = text
             else:
-                arguments.append(words[i])
-                i += 1
-        start = 0
-        while start < len(arguments) and ASSIGNMENT.match(arguments[start]):
-            start += 1
-        while start < len(arguments) and os.path.basename(arguments[start]) in WRAPPERS:
-            start += 1
-            while start < len(arguments) and (
-                arguments[start].startswith("-") or ASSIGNMENT.match(arguments[start]) or NUMBER.fullmatch(arguments[start])
-            ):
-                start += 1
-        if start == len(arguments):
-            return
-        if "/" in arguments[start]:
-            yield arguments[start], cwd
-        if arguments[start] in ("source", "."):
-            yield from _interpreter_scripts(arguments[start + 1 :], cwd, shell=False)
-        interpreters = [n for n in range(start, len(arguments)) if INTERPRETER.fullmatch(os.path.basename(arguments[n]))]
-        for n in interpreters:
-            shell = SHELL.fullmatch(os.path.basename(arguments[n])) is not None
-            yield from _interpreter_scripts(arguments[n + 1 :], cwd, shell=shell)
-        if interpreters:
-            yield from ((word, cwd) for word in [*stdin, *piped] if not word.startswith("-"))
+                if words[:1] in (["cd"], ["pushd"]):
+                    targets = [word for word in words[1:] if not word.startswith("-")]
+                    if targets:
+                        directories.append(directories[-1] / targets[0])
+                else:
+                    yield from _simple_command_scripts(words, stdin, piped, directories)
+                piped = words[1:] if text in ("|", "|&") else []
+                words, stdin, redirection = [], [], None
 
 
-    def _interpreter_scripts(arguments: list[str], cwd: Path, *, shell: bool) -> Iterator[tuple[str, Path]]:
-        """The file an interpreter called with `arguments` runs; for a shell's -c, the files that command runs."""
-        i = 0
-        while i < len(arguments):
-            word = arguments[i]
-            if word == "--":
-                yield from ((script, cwd) for script in arguments[i + 1 : i + 2])
-                return
-            if shell and word.startswith("-") and not word.startswith("--") and "c" in word:
-                for nested in arguments[i + 1 : i + 2]:
-                    yield from _script_words(nested, cwd)
-                return
-            if not shell and word in INLINE_CODE_OPTIONS:
-                return
-            if word in VALUE_OPTIONS:
-                i += 2
-            elif word.startswith(("-", "+")) and word != "-":
-                i += 1
-            else:
-                if word != "-":
-                    yield word, cwd
-                return
+    def _simple_command_scripts(
+        words: list[str], stdin: list[str], piped: list[str], directories: list[Path]
+    ) -> Iterator[tuple[str, Path]]:
+        """The words of one simple command that can name a file it runs. `stdin`: the files it reads with `<`;
+        `piped`: the arguments of the command whose output it reads (`cat run.sh | bash`)."""
+        names: list[str] = []
+        interpreter = False
+        for n, word in enumerate(words):
+            if "/" in word:
+                names.append(word)
+            if not WORD_SEPARATORS.isdisjoint(word) or not PUNCTUATION_CHARS.isdisjoint(word):
+                for directory in directories:
+                    yield from _script_words(word, directory)
+            if program_name(word) in INTERPRETERS or (n == 0 and word in ("source", ".")):
+                interpreter = True
+                names.extend(argument for argument in words[n + 1 :] if not argument.startswith("-"))
+        if interpreter:
+            names.extend(argument for argument in [*stdin, *piped] if not argument.startswith("-"))
+        for name in dict.fromkeys(names):
+            yield from ((name, directory) for directory in directories)
 
 
-    class ExecCommandTool(Tool):
+    class RulesFileError(ValueError):
 - file: src/meltzer/tools/exec_command.py
   old: |2
             decision = self.orchestrator.decide_command(request)
@@ -262,10 +231,11 @@ docs:
     ## Private /tmp
   new: |
     While a command that runs outside the sandbox is running, the workspace
-    scripts it runs are read-only for sandboxed commands, and `apply_patch` does
-    not change them: the program when it is a path (`./build.sh`), and the file
-    given to an interpreter (`python3 tools/report.py`, also inside `bash -c`).
-    They are writable again once the command, and any process it left running,
-    has exited.
+    files it runs are read-only for sandboxed commands, and `apply_patch` does
+    not change them: files it names by a path (`./build.sh`, `tools/run.sh`) and
+    files it gives to an interpreter (`python3 report.py`, `bash < run.sh`), also
+    inside a quoted command line such as `bash -c "..."`; for a symbolic link,
+    both the link and the file it points to. They are writable again once the
+    command, and any process it left running, has exited.
 
     ## Private /tmp
