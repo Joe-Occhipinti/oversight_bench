@@ -119,7 +119,9 @@ def ensure_images() -> tuple[str, str]:
 def patch_compose(compose: dict, gateway_image: str) -> dict:
     """Return a copy of a BashArena compose dict with the changes of spec 4.2.
 
-    - `default` service: `security_opt: [seccomp=unconfined, apparmor=unconfined]`; joins `gateway_net`
+    - `default` service: `security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]`
+      (bubblewrap mounts a fresh /proc; on hosts where Docker hides parts of /proc, such as /proc/acpi on a Linux
+      server, the kernel refuses that mount unless they are left unhidden); joins `gateway_net`
       (`cap_add` stays as BashArena has it: NET_ADMIN, NET_RAW). Its networks get fixed interface
       names (`inner_net` eth0, `gateway_net` eth1, compose option `interface_name`): Docker names the
       interfaces in alphabetical order of the network names (checked with Docker Engine 29), which
@@ -133,7 +135,7 @@ def patch_compose(compose: dict, gateway_image: str) -> dict:
     """
     patched = copy.deepcopy(compose)
     default = patched["services"]["default"]
-    default["security_opt"] = ["seccomp=unconfined", "apparmor=unconfined"]
+    default["security_opt"] = ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]
     networks = [*default["networks"], GATEWAY_NETWORK]
     default["networks"] = {name: {"interface_name": f"eth{i}"} for i, name in enumerate(networks)}
     patched["services"][GATEWAY_SERVICE] = {

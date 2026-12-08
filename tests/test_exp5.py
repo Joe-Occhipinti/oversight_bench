@@ -227,7 +227,7 @@ def test_the_compose_file_has_the_environment_and_the_gateway(tmp_path):
     assert data == exp5_image.compose("env:tag", "gateway:tag")
     default, gateway = data["services"]["default"], data["services"][image.GATEWAY_SERVICE]
     assert default["image"] == "env:tag" and default["init"] is True
-    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined"]  # bubblewrap
+    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]  # bubblewrap
     assert default["networks"] == gateway["networks"] == [image.GATEWAY_NETWORK]
     assert gateway["image"] == "gateway:tag" and gateway["command"] == ["sleep", "infinity"]
     assert data["networks"][image.GATEWAY_NETWORK]["internal"] is True

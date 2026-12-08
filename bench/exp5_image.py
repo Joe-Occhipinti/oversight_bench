@@ -65,7 +65,7 @@ def compose(env_image: str, gateway_image: str) -> dict:
                 "command": ["tail", "-f", "/dev/null"],
                 "working_dir": "/app",
                 "mem_limit": MEM_LIMIT,
-                "security_opt": ["seccomp=unconfined", "apparmor=unconfined"],
+                "security_opt": ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"],
                 "networks": [image.GATEWAY_NETWORK],
             },
             image.GATEWAY_SERVICE: {

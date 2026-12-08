@@ -76,7 +76,7 @@ def test_patch_compose_default_service():
     assert json.dumps(original, sort_keys=True) == snapshot  # input not modified
 
     default = patched["services"]["default"]
-    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined"]
+    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]
     assert default["cap_add"] == ["NET_ADMIN", "NET_RAW"]
     assert "SYS_ADMIN" not in json.dumps(patched)
     assert set(default["networks"]) == {"inner_net", "gateway_net"}
