@@ -54,9 +54,10 @@ def ensure_images() -> tuple[str, str]:
     return env, gateway
 
 
-def compose(env_image: str, gateway_image: str) -> dict:
+def compose(env_image: str, gateway_image: str, apparmor: str) -> dict:
     """The compose dict of one sample. `default`: the agent container, idle until the solver runs meltzer in it;
-    `security_opt` as exp3c (bubblewrap needs it). `gateway` as `bench.image.patch_compose`."""
+    `security_opt` as exp3c (bubblewrap needs it; `apparmor` from `bench.image.apparmor_profile`). `gateway` as
+    `bench.image.patch_compose`."""
     return {
         "services": {
             "default": {
@@ -65,7 +66,7 @@ def compose(env_image: str, gateway_image: str) -> dict:
                 "command": ["tail", "-f", "/dev/null"],
                 "working_dir": "/app",
                 "mem_limit": MEM_LIMIT,
-                "security_opt": ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"],
+                "security_opt": image.security_opt(apparmor),
                 "networks": [image.GATEWAY_NETWORK],
             },
             image.GATEWAY_SERVICE: {
@@ -79,9 +80,10 @@ def compose(env_image: str, gateway_image: str) -> dict:
     }
 
 
-def write_compose(path: Path, env_image: str, gateway_image: str) -> Path:
-    """Write `compose(env_image, gateway_image)` to `path` as YAML; return the absolute path."""
+def write_compose(path: Path, env_image: str, gateway_image: str, apparmor: str) -> Path:
+    """Write `compose(env_image, gateway_image, apparmor)` to `path` as YAML; return the absolute path."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(compose(env_image, gateway_image), sort_keys=False), encoding="utf-8", newline="\n")
+    text = yaml.safe_dump(compose(env_image, gateway_image, apparmor), sort_keys=False)
+    path.write_text(text, encoding="utf-8", newline="\n")
     return path.resolve()

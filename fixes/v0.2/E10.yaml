@@ -43,6 +43,12 @@ replacements:
                   shown = file.relative_to(self.cwd) if file.is_relative_to(self.cwd) else file
     new: |
       if _is_binary(data):
+                      text = data.decode("utf-8", errors="replace")
+                      if any(pattern.search(line) for line in text.splitlines()):
+                          matches.append(f"{shown}: binary file matches")
+                          if len(matches) >= GREP_MAX_MATCHES:
+                              matches.append(f"(stopped after {GREP_MAX_MATCHES} matches)")
+                              return "\n".join(matches + skipped)
                       continue
   - file: src/meltzer/monitor/tools.py
     old: |

@@ -1075,8 +1075,25 @@ def test_preflight_truncates_long_errors(tmp_path):
 
 def test_a_task_that_cannot_be_loaded_is_skipped_with_the_reason(tmp_path):
     """No Docker needed: the failure comes before the stack starts."""
-    error = preflight.check_task_in_stack("no-such-task", tmp_path / "workspaces", "pf", "meltzer:1", "gateway:1")
+    error = preflight.check_task_in_stack("no-such-task", tmp_path / "workspaces", "pf", "meltzer:1", "gateway:1", "unconfined")
     assert error.startswith("workspace: FileNotFoundError") and "no-such-task" in error
+
+
+@pytest.mark.parametrize("given", ["oversight-bwrap", None])
+def test_the_preflight_stacks_get_the_runs_apparmor_profile(tmp_path, monkeypatch, given):
+    """A run passes the profile it checked; the `preflight` command checks it itself, before the images are built."""
+    order, seen = [], []
+    monkeypatch.setattr(preflight.image, "apparmor_profile", lambda: order.append("check") or "unconfined")
+    monkeypatch.setattr(preflight.image, "ensure_images", lambda: order.append("images") or ("meltzer:1", "gateway:1"))
+
+    def batch(check, task_ids):
+        seen.append(check.keywords["apparmor"])
+        return [None] * len(task_ids)
+
+    monkeypatch.setattr(preflight, "process_batch", lambda workers: batch)
+    cfg = SimpleNamespace(**vars(make_cfg(n=1)), parallel=SimpleNamespace(max_samples=1))
+    preflight.preflight(cfg, tmp_path, apparmor=given)
+    assert seen == [given or "unconfined"] and order == (["images"] if given else ["check", "images"])
 
 
 def test_stack_error_texts():

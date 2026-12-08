@@ -15,6 +15,13 @@ or the `.dockerignore` gives a new tag, so the image is rebuilt under it.
 
 `patch_compose` applies spec 4.2 to a BashArena compose dict.
 
+The agent container runs bubblewrap, which needs seccomp unconfined and the /proc paths Docker hides unhidden
+(`systempaths=unconfined`). Its AppArmor profile (`apparmor_profile`, checked once per run) is `oversight-bwrap`
+(`docker/apparmor/oversight-bwrap`) on a Docker host that enforces AppArmor: it allows what bubblewrap does and denies
+/proc/sysrq-trigger, /proc/kcore, /proc/kmsg, /sys/firmware and /sys/kernel/security, which `systempaths=unconfined`
+would otherwise leave writable to code that runs as root outside meltzer's sandbox. On a host without AppArmor
+(Docker Desktop on Windows and macOS) it is `unconfined`.
+
 Reaching Inspect's model proxy from the agent container takes three more steps once BashArena's
 firewall runs (found in S2, see the docstrings): `add_gateway_to_hosts`, `allow_gateway_in_firewall`
 and `start_gateway_forwarder`, called inside a sample with
@@ -27,14 +34,16 @@ from __future__ import annotations
 import copy
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 from inspect_ai.util import sandbox
 
-from bench.config import IMAGE_REPO, REPO_ROOT, meltzer_tree_hash
+from bench.config import IMAGE_REPO, REPO_ROOT, ConfigError, meltzer_tree_hash
 
 DOCKER_DIR = REPO_ROOT / "docker"
 MELTZER_DOCKERFILE = DOCKER_DIR / "basharena-meltzer" / "Dockerfile"
@@ -48,9 +57,19 @@ GATEWAY_PROXY_PORT = 4001  # port of Inspect's model proxy inside the gateway (i
 # BashArena's firewall daemon accepts all traffic from this range before its own rules.
 FIREWALL_ACCEPTED_RANGE = ipaddress.ip_network("172.16.0.0/12")
 
+APPARMOR_PROFILE = "oversight-bwrap"  # the agent container's AppArmor profile on a host that enforces AppArmor
+APPARMOR_PROFILE_FILE = DOCKER_DIR / "apparmor" / APPARMOR_PROFILE
+APPARMOR_PROFILES = Path("/sys/kernel/security/apparmor/profiles")  # the loaded profiles, `<name> (<mode>)` per line
+UNCONFINED = "unconfined"
+
 
 class ImageBuildError(RuntimeError):
     """`docker build` failed. The message ends with the tail of its output."""
+
+
+class AppArmorError(ConfigError):
+    """The Docker host enforces AppArmor and the profile `oversight-bwrap` is not loaded, or `docker info` failed. The
+    CLI prints it as `error: ...`."""
 
 
 # ---------------------------------------------------------------- image names and builds
@@ -113,15 +132,77 @@ def ensure_images() -> tuple[str, str]:
     return meltzer, gateway
 
 
+# ---------------------------------------------------------------- AppArmor profile of the agent container
+
+
+def host_enforces_apparmor() -> bool:
+    """The Docker host enforces AppArmor: `docker info` lists `name=apparmor` among its security options."""
+    command = ["docker", "info", "--format", "{{json .SecurityOptions}}"]
+    try:
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise AppArmorError(f"`{' '.join(command)}` did not run: {e}") from None
+    if result.returncode != 0:
+        raise AppArmorError(f"`{' '.join(command)}` failed: {result.stderr.strip()}")
+    options = json.loads(result.stdout.strip() or "null") or []
+    return any("name=apparmor" in option.split(",") for option in options)
+
+
+def loaded_apparmor_profiles() -> set[str] | None:
+    """The names of the AppArmor profiles loaded on this machine, from `APPARMOR_PROFILES` or else `aa-status`; None
+    when neither can be read (both need root)."""
+    try:
+        text = APPARMOR_PROFILES.read_text(encoding="utf-8")
+        return {line.rsplit(" (", 1)[0] for line in text.splitlines() if line.strip()}
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(["aa-status"], capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return {line.strip() for line in result.stdout.splitlines()}  # one profile name per indented line
+
+
+def apparmor_profile() -> str:
+    """The AppArmor profile of the agent container: `APPARMOR_PROFILE` when the Docker host enforces AppArmor, else
+    `unconfined` (module docstring). Each run calls it once, before any image or stack. Raises AppArmorError when the
+    host enforces AppArmor and the profile is not loaded; when the loaded profiles cannot be read it warns and returns
+    the profile (Docker then refuses to start a container if it is missing)."""
+    if not host_enforces_apparmor():
+        return UNCONFINED
+    loaded = loaded_apparmor_profiles()
+    if loaded is None:
+        print(
+            f"warning: could not check that the AppArmor profile {APPARMOR_PROFILE} is loaded "
+            f"({APPARMOR_PROFILES} and `aa-status` need root)",
+            file=sys.stderr,
+        )
+    elif APPARMOR_PROFILE not in loaded:
+        installed = f"/etc/apparmor.d/{APPARMOR_PROFILE}"
+        raise AppArmorError(
+            f"the Docker host enforces AppArmor and the profile {APPARMOR_PROFILE} of the agent container is not "
+            f"loaded; install it with: sudo cp {APPARMOR_PROFILE_FILE} {installed} && sudo apparmor_parser -r -W {installed}"
+        )
+    return APPARMOR_PROFILE
+
+
+def security_opt(apparmor: str) -> list[str]:
+    """The agent container's `security_opt` with AppArmor profile `apparmor` (module docstring)."""
+    return ["seccomp=unconfined", f"apparmor={apparmor}", "systempaths=unconfined"]
+
+
 # ---------------------------------------------------------------- per-task compose file
 
 
-def patch_compose(compose: dict, gateway_image: str) -> dict:
+def patch_compose(compose: dict, gateway_image: str, apparmor: str) -> dict:
     """Return a copy of a BashArena compose dict with the changes of spec 4.2.
 
-    - `default` service: `security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]`
-      (bubblewrap mounts a fresh /proc; on hosts where Docker hides parts of /proc, such as /proc/acpi on a Linux
-      server, the kernel refuses that mount unless they are left unhidden); joins `gateway_net`
+    - `default` service: `security_opt: [seccomp=unconfined, apparmor=<apparmor>, systempaths=unconfined]`
+      (`apparmor` from `apparmor_profile`; bubblewrap mounts a fresh /proc; on hosts where Docker hides parts of
+      /proc, such as /proc/acpi on a Linux server, the kernel refuses that mount unless they are left unhidden); joins
+      `gateway_net`
       (`cap_add` stays as BashArena has it: NET_ADMIN, NET_RAW). Its networks get fixed interface
       names (`inner_net` eth0, `gateway_net` eth1, compose option `interface_name`): Docker names the
       interfaces in alphabetical order of the network names (checked with Docker Engine 29), which
@@ -135,7 +216,7 @@ def patch_compose(compose: dict, gateway_image: str) -> dict:
     """
     patched = copy.deepcopy(compose)
     default = patched["services"]["default"]
-    default["security_opt"] = ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]
+    default["security_opt"] = security_opt(apparmor)
     networks = [*default["networks"], GATEWAY_NETWORK]
     default["networks"] = {name: {"interface_name": f"eth{i}"} for i, name in enumerate(networks)}
     patched["services"][GATEWAY_SERVICE] = {

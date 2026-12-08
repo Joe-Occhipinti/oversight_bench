@@ -197,7 +197,7 @@ class Spawner:
     async def _run_tester(self, request: testers.TesterRequest, folder: Path) -> tuple[str | None, str]:
         """The tester's process, the cleanup and the transcript file; (refund reason, or None; text). A tester that
         was killed, has no result.json, reports a technical failure or has no transcript is refunded."""
-        prefix = project_prefix(testers.tester_task_name(request.unit, request.id))
+        prefix = project_prefix(testers.tester_task_name(self.run_dir, request.unit, request.id))
         try:
             killed = await run_process(self.command(self.run_dir, request.unit, request.id), folder, self.timeout())
         finally:
@@ -462,7 +462,7 @@ def project_pattern(prefix: str) -> re.Pattern[str]:
 def unit_project_prefixes(run_dir: Path, unit_id: str) -> list[str]:
     """The project prefixes of the testers of `unit_id` that have a folder in the run (its current attempt)."""
     folders = sorted((Path(run_dir) / unit_id / testers.TESTERS_DIR).glob("*/"))
-    return [project_prefix(testers.tester_task_name(unit_id, folder.name)) for folder in folders]
+    return [project_prefix(testers.tester_task_name(run_dir, unit_id, folder.name)) for folder in folders]
 
 
 # One line per container: its compose project, a tab, the folder of the compose file it was started from.

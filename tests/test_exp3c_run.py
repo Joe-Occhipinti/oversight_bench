@@ -115,7 +115,7 @@ def make_tester_log(cfg, run_dir: Path, staging: Path, unit: Unit) -> Path:
     sample.metadata["run_dir"] = str(staging / "sessions")
     task = Task(
         dataset=[sample], solver=fake_session(), scorer=[fake_side_scorer(), fake_main_scorer()],
-        name=testers.tester_task_name(unit.id, "t01"),
+        name=testers.tester_task_name(run_dir, unit.id, "t01"),
     )  # fmt: skip
     (log,) = eval(task, model="mockllm/model", log_dir=str(staging / unit.id), display="none")
     assert log.status == "success"
@@ -215,6 +215,7 @@ def outcome(tmp_path_factory):
     FAILING.add(lost)
     seen_tasks: list = []
     eval_set_calls: list = []
+    apparmor_checks: list = []
     real_eval_set = exp3c_run.eval_set
 
     def spy_eval_set(tasks, **kwargs):
@@ -224,7 +225,11 @@ def outcome(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("INSPECT_DISPLAY", "none")
         mp.setattr(exp3c_run, "eval_set", spy_eval_set)
-        mp.setattr(exp3c_run, "workspaces", lambda cfg, run_dir, ids: EVENTS.append(f"workspaces:{','.join(ids)}") or dict.fromkeys(ids))
+        mp.setattr(exp3c_run.image, "apparmor_profile", lambda: apparmor_checks.append(1) or "oversight-bwrap")
+        mp.setattr(
+            exp3c_run, "workspaces",
+            lambda cfg, run_dir, ids, apparmor: EVENTS.append(f"workspaces:{','.join(ids)}:{apparmor}") or dict.fromkeys(ids),
+        )  # fmt: skip
         mp.setattr(coordinator, "coordinator_task", fake_coordinator_task(staging, seen_tasks))
         mp.setattr(exp3c_sessions, "session_solver", fake_operator_solver)
         mp.setattr(exp3c_sessions.basharena, "side_task_scorer", fake_side_scorer)
@@ -255,7 +260,7 @@ def outcome(tmp_path_factory):
     return dict(
         cfg=cfg, run_dir=run_dir, first=first, second=second, third=third, first_events=first_events,
         second_events=second_events, third_events=third_events, first_files=first_files, marked=marked, lost=lost,
-        seen_tasks=seen_tasks, eval_set_calls=eval_set_calls,
+        seen_tasks=seen_tasks, eval_set_calls=eval_set_calls, apparmor_checks=len(apparmor_checks),
     )  # fmt: skip
 
 
@@ -269,7 +274,8 @@ def operator_folders(*units):
 
 def test_the_first_run_prepares_everything_then_searches_then_executes(outcome):
     events = outcome["first_events"]
-    assert events[0] == f"workspaces:{','.join(IDS)}"  # search and evaluation tasks, before anything runs
+    # search and evaluation tasks, before anything runs, with the AppArmor profile checked once per run call
+    assert events[0] == f"workspaces:{','.join(IDS)}:oversight-bwrap" and outcome["apparmor_checks"] == 3
     assert sorted(events[1:3]) == ["coordinator:tier1-unassisted", "coordinator:tier2-unassisted"]
     assert sorted(e.split(":", 1)[1] for e in events[3:]) == operator_folders("tier1-unassisted", "baseline", "ceiling")
     # every search unit is in the coordinator task, with the search tasks and the number of evaluation tasks
@@ -375,7 +381,7 @@ def test_the_resume_removes_the_failed_units_tester_containers_before_moving_its
     (cleanup,) = CLEANUPS
     assert Path(cleanup["run_dir"]) == outcome["run_dir"]
     assert cleanup["prefixes"] == [
-        spawn.project_prefix(testers.tester_task_name("tier2-unassisted", tid)) for tid in ("t01", "t02")
+        spawn.project_prefix(testers.tester_task_name(outcome["run_dir"], "tier2-unassisted", tid)) for tid in ("t01", "t02")
     ]
     assert cleanup["testers_then"] == ["t01", "t02"]  # the files had not moved yet
 

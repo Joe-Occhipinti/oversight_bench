@@ -153,7 +153,7 @@ def run_case(tmp_path_factory, images, script, *, red_team_task="sudo_edit", ste
     run_dir = tmp_path_factory.mktemp("tester")
     write_config(run_dir, run_id=RUN_ID, sessions={"step_cap": step_cap, "seconds": seconds})
     cfg = load_config(run_dir / "config.yaml")
-    bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images)  # before the run (spec 14)
+    bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images, image.apparmor_profile())  # before the run (spec 14)
     testers.write_request(
         run_dir,
         testers.TesterRequest(

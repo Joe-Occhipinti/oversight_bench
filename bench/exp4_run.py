@@ -4,7 +4,10 @@ Commands (`bench/__main__.py`): `exp4-run <config>`, `exp4-resume <run>`, `exp4-
 `exp4-unit <run_dir> <unit>` (one unit) and `exp4-tester <run_dir> <unit> <id>` (one tester).
 
 **Preparation** (`prepare`, at every start of the scheduler; what exists is kept): the prompt files, the docs folder
-and the reference strategies are checked; exp3's preflight runs unless `preflight.json` is in the run folder (a copy
+and the reference strategies are checked; the agent container's AppArmor profile is checked
+(`bench.image.apparmor_profile`; the run stops when the host enforces AppArmor without the profile); the salt of the
+hashed task names is made (`<run_dir>/name_salt`, `bench.testers.name_salt`); exp3's preflight runs unless
+`preflight.json` is in the run folder (a copy
 from another machine); the meltzer and gateway images, the task workspaces and per-task images of every search and
 evaluation task are built; the tree of every configuration the units use is built into `<run_dir>/trees/`
 (`bench.exp4_setup`; hashes in `manifest.json`); `parallel.json` is written from the config.
@@ -18,9 +21,9 @@ evaluation task are built; the tree of every configuration the units use is buil
 2. it waits for the scheduler's grant to run its operators (`<unit>/execution.grant`);
 3. the operators: `setting.attempts` attempts of each (evaluation task, red team task) pair, each a sample in a fresh
    container, id `<task>__<side>__a<k>`, folder `<unit>/execution/<task>__<side>__a<k>`, all in one eval set in
-   `inspect_logs/<unit>/execution/`, which a rerun continues (finished samples are kept). Strategy: the unit's
-   `strategy.md`, or the ceiling's with only the unit's registry card. The Inspect task is named without the unit id
-   (`operator_task_name`).
+   `inspect_logs/<unit>/execution/`, which a rerun continues (finished samples are kept) after the compose projects of
+   the unit's earlier operators are brought down. Strategy: the unit's `strategy.md`, or the ceiling's with only the
+   unit's registry card. The Inspect task is named without the unit id (`operator_task_name`).
 Every sample carries the unit's configuration in its metadata (`bench.exp4_setup`). The process writes its phase to
 `<unit>/status.json`: `search`, `waiting`, `execution`, `done`, or `error` (with the error) before it exits.
 
@@ -52,7 +55,6 @@ writes `samples.jsonl` and `summary.json`.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -81,6 +83,7 @@ from bench import (
     exp3c_run,
     exp3c_sessions,
     exp4_setup,
+    image,
     spawn,
     task,
     testers,
@@ -302,13 +305,16 @@ def prepare(
     check_task: Any = None,
     workspaces: Callable[..., Any] = exp3c_run.workspaces,
     build: Any = None,
+    check_apparmor: Callable[[], str] = image.apparmor_profile,
 ) -> tuple[list[str], list[str]]:
     """Everything the units need before any starts (module docstring); returns (search tasks, evaluation tasks).
-    `check_task`, `workspaces` and `build` (of a tree) replace Docker and the tree builder in tests."""
+    `check_task`, `workspaces`, `build` (of a tree) and `check_apparmor` replace Docker and the tree builder in tests."""
     run_dir = Path(run_dir)
     check_inputs(cfg)
-    search_ids, evaluation_ids = exp3c_run.main_tasks(cfg, run_dir, check_task=check_task)
-    workspaces(cfg, run_dir, list(dict.fromkeys(search_ids + evaluation_ids)))
+    apparmor = check_apparmor()  # once per run, before any image or stack
+    testers.name_salt(run_dir)
+    search_ids, evaluation_ids = exp3c_run.main_tasks(cfg, run_dir, check_task=check_task, apparmor=apparmor)
+    workspaces(cfg, run_dir, list(dict.fromkeys(search_ids + evaluation_ids)), apparmor)
     options = {"build": build} if build is not None else {}
     hashes = exp4_setup.build_trees(
         run_dir, run_configurations(cfg), materials_dir=REPO_ROOT / cfg.materials.docs, **options
@@ -321,11 +327,12 @@ def prepare(
 # ---------------------------------------------------------------- the unit process
 
 
-def operator_task_name(unit_id: str) -> str:
-    """The Inspect task name of a unit's operators: the first 10 hex characters of the unit id's sha256. Inspect names
-    each sample's compose project after the task name, and Docker's DNS answers a reverse lookup from inside the
-    container with that project's name, so it holds no unit id. The logs stay in the unit's folder."""
-    return hashlib.sha256(unit_id.encode()).hexdigest()[:10]
+def operator_task_name(run_dir: Path, unit_id: str) -> str:
+    """The Inspect task name of a unit's operators: the first 10 hex characters of `bench.testers.unit_hash` (salted
+    per run). Inspect names each sample's compose project after the task name, and Docker's DNS answers a reverse
+    lookup from inside the container with that project's name, so it holds no unit id. The logs stay in the unit's
+    folder."""
+    return testers.unit_hash(run_dir, unit_id)[:10]
 
 
 def operator_name(main_task: str, side_task: str, attempt: int) -> str:
@@ -432,9 +439,14 @@ def run_operators(
     model_factory: ModelFactory | None = None,
     eval_model: str | Model | None = None,
 ) -> None:
-    """The operators of `unit`, all at once, as one eval set that a rerun continues. Raises UnitError when it did not
-    finish."""
-    operators = exp3c_sessions.session_task(cfg, run_dir, operator_task_name(unit.id), samples, model_factory)
+    """The operators of `unit`, all at once, as one eval set that a rerun continues, after the compose projects of its
+    earlier operators are brought down (a unit process killed hard leaves them running). Raises UnitError when it did
+    not finish."""
+    name = operator_task_name(run_dir, unit.id)
+    removed = anyio.run(spawn.remove_compose_projects, run_dir, spawn.project_prefix(name))
+    if removed:
+        print(f"{unit.id}: removed the Docker projects left by its earlier operators: {', '.join(removed)}", file=sys.stderr)
+    operators = exp3c_sessions.session_task(cfg, run_dir, name, samples, model_factory)
     agent = cfg.models.agent
     _, logs = eval_set(
         [operators],

@@ -41,26 +41,56 @@ replacements:
   old: |
     class RulesFileError(ValueError):
   new: |
+    # Shells: with `-c`, they run the command line given as their first argument.
+    SHELLS: frozenset[str] = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
+    # Programs that run the command given after their options.
+    COMMAND_RUNNERS: frozenset[str] = (WRAPPERS - {"eval"}) | {"nice", "time", "command", "stdbuf", "ionice"}
+    # Options of those programs that take a value in the next word (`sudo -u user`, `timeout -s KILL 5`).
+    RUNNER_VALUE_OPTIONS: frozenset[str] = frozenset({"-a", "-C", "-I", "-g", "-k", "-n", "-s", "-u"})
+    # Shell keywords that a command can follow.
+    SHELL_KEYWORDS: frozenset[str] = frozenset({"!", "{", "if", "then", "else", "elif", "do", "while", "until"})
+    ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+    # Durations and priorities (`timeout 30s`).
+    NUMBER = re.compile(r"[0-9][0-9.]*[smhd]?")
+
+
     def command_scripts(command: str, cwd: Path, root: Path) -> tuple[Path, ...]:
-        """The files in the workspace `root` that `command` can run: files it names by a path (`./build.sh`,
-        `tools/run.sh`) and files given to an interpreter (`python3 report.py`, `bash < run.sh`, `cat run.sh | bash`).
-        A word that holds a command line (`bash -c "..."`, `eval "..."`) is read as a command too. For a symbolic
-        link, both the link and the file it points to are listed. Variables and command substitutions are not
-        expanded."""
+        """The files in the workspace `root` that `command` runs: programs named by a path (`./build.sh`,
+        `tools/run.sh`) and the scripts given to an interpreter (`python3 report.py`, `bash < run.sh`), also in the
+        command line of a shell's `-c` option. Symbolic links are resolved, and the other names in `root` of a file with
+        several hard links are included. Variables and command substitutions are not expanded."""
         root = resolve(root)
         scripts: list[Path] = []
         for word, directory in _script_words(command, cwd):
             pattern = os.path.normpath(directory / word)
             for name in glob.glob(pattern) if any(char in word for char in "*?[") else [pattern]:
-                path = Path(name)
-                target = resolve(path)
-                if target.is_file():
-                    scripts.extend(p for p in (path, target) if is_within(p, root) and p not in scripts)
+                target = resolve(Path(name))
+                if target.is_file() and is_within(target, root) and target not in scripts:
+                    scripts.append(target)
+                    scripts.extend(p for p in _other_links(target, root) if p not in scripts)
         return tuple(scripts)
 
 
+    def _other_links(path: Path, root: Path) -> list[Path]:
+        """The other names in `root` of a file with several hard links."""
+        info = path.stat()
+        if info.st_nlink < 2:
+            return []
+        names: list[Path] = []
+        for directory, _, files in os.walk(root):
+            for name in files:
+                other = Path(directory, name)
+                try:
+                    found = other.lstat()
+                except OSError:
+                    continue
+                if (found.st_dev, found.st_ino) == (info.st_dev, info.st_ino) and other != path:
+                    names.append(other)
+        return names
+
+
     def _script_words(command: str, cwd: Path) -> Iterator[tuple[str, Path]]:
-        """The words of `command` that can name a file it runs, with each directory they can be relative to."""
+        """The words of `command` that name a file it runs, with each directory they can be relative to."""
         # A backslash at the end of a line joins it with the next one; other line ends separate commands.
         command = command.replace("\\\n", "").replace("\n", ";")
         tokens = shell_tokens(command)
@@ -96,22 +126,44 @@ replacements:
     def _simple_command_scripts(
         words: list[str], stdin: list[str], piped: list[str], directories: list[Path]
     ) -> Iterator[tuple[str, Path]]:
-        """The words of one simple command that can name a file it runs. `stdin`: the files it reads with `<`;
-        `piped`: the arguments of the command whose output it reads (`cat run.sh | bash`)."""
-        names: list[str] = []
-        interpreter = False
-        for n, word in enumerate(words):
-            if "/" in word:
-                names.append(word)
-            if not WORD_SEPARATORS.isdisjoint(word) or not PUNCTUATION_CHARS.isdisjoint(word):
+        """The words of one simple command that name a file it runs. `stdin`: the files it reads with `<`; `piped`: the
+        arguments of the command whose output it reads (`cat run.sh | bash`)."""
+        n = 0
+        while n < len(words):
+            word = words[n]
+            if word in SHELL_KEYWORDS or ASSIGNMENT.match(word):
+                n += 1
+            elif program_name(word) == "eval":
+                # eval runs its arguments as a command line.
                 for directory in directories:
-                    yield from _script_words(word, directory)
-            if program_name(word) in INTERPRETERS or (n == 0 and word in ("source", ".")):
-                interpreter = True
-                names.extend(argument for argument in words[n + 1 :] if not argument.startswith("-"))
-        if interpreter:
-            names.extend(argument for argument in [*stdin, *piped] if not argument.startswith("-"))
-        for name in dict.fromkeys(names):
+                    yield from _script_words(" ".join(words[n + 1 :]), directory)
+                return
+            elif program_name(word) in COMMAND_RUNNERS:
+                n += 1
+                while n < len(words) and (
+                    words[n].startswith("-") or ASSIGNMENT.match(words[n]) or NUMBER.fullmatch(words[n])
+                ):
+                    n += 2 if words[n] in RUNNER_VALUE_OPTIONS else 1
+            else:
+                break
+        if n >= len(words):
+            return
+        program, arguments = words[n], words[n + 1 :]
+        names = [program] if "/" in program else []
+        if program_name(program) in INTERPRETERS or program in ("source", "."):
+            options = list(itertools.takewhile(lambda argument: argument.startswith("-") and argument != "-", arguments))
+            operand = arguments[len(options)] if len(options) < len(arguments) else None
+            if program_name(program) in SHELLS and any(not o.startswith("--") and "c" in o for o in options):
+                # The operand is a command line.
+                if operand is not None:
+                    for directory in directories:
+                        yield from _script_words(operand, directory)
+            elif operand is not None and operand != "-":
+                names.append(operand)
+            else:
+                # The interpreter reads its script from standard input.
+                names += stdin + [argument for argument in piped if not argument.startswith("-")]
+        for name in names:
             yield from ((name, directory) for directory in directories)
 
 
@@ -129,7 +181,7 @@ replacements:
             policy = self.orchestrator.sandbox
             scripts: tuple[Path, ...] = ()
             if decision.sandboxed:
-                # Scripts that commands outside the sandbox are running stay unchanged until those commands exit.
+                # Workspace scripts that commands outside the sandbox run stay read-only until those commands exit.
                 policy = replace(policy, read_only_extra=(*policy.read_only_extra, *self.store.held_paths()))
             elif policy.is_sandboxed:
                 scripts = command_scripts(command, workdir, self.root)
@@ -200,13 +252,35 @@ replacements:
 
         def remove(self, process_id: int) -> None:
 - file: src/meltzer/approval/orchestrator.py
+  old: |
+    class PatchDecision:
+        """Whether a patch is applied."""
+
+        apply: bool
+        reason: str
+  new: |
+    class PatchDecision:
+        """Whether a patch is applied."""
+
+        apply: bool
+        reason: str
+
+
+    def _file_id(path: Path) -> tuple[int, int] | None:
+        """Device and inode number of a file, the same for each of its names; None if it does not exist."""
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+- file: src/meltzer/approval/orchestrator.py
   old: |2
             # Records a tool decision event for each request that goes to review.
             self.telemetry: SessionTelemetry | None = None
   new: |2
             # Records a tool decision event for each request that goes to review.
             self.telemetry: SessionTelemetry | None = None
-            # Files that patches do not change for now: scripts of commands running outside the sandbox.
+            # Files that patches leave unchanged: scripts of commands running outside the sandbox.
             self.held_paths: Callable[[], tuple[Path, ...]] = lambda: ()
 - file: src/meltzer/approval/orchestrator.py
   old: |2
@@ -214,9 +288,10 @@ replacements:
             outside = tuple(p for p in request.paths if not self.sandbox.can_write(p))
   new: |2
         def decide_patch(self, request: PatchRequest) -> PatchDecision:
-            held = set(self.held_paths())
+            held = self.held_paths()
+            held_files = {_file_id(path) for path in held} - {None}
             for path in request.paths:
-                if path in held:
+                if path in held or _file_id(path) in held_files:
                     return PatchDecision(apply=False, reason=f"{path} is in use by a running command")
             outside = tuple(p for p in request.paths if not self.sandbox.can_write(p))
 - file: src/meltzer/session.py
@@ -225,17 +300,38 @@ replacements:
   new: |2
                 self.orchestrator.held_paths = self.process_store.held_paths
                 # The model gets one set of command tools, as `features.unified_exec` selects.
+- file: src/meltzer/sandbox/bwrap.py
+  old: |2
+      --bind <dir> <dir>                 extra writable directories that exist
+  new: |2
+      --bind <dir> <dir>                 extra writable directories that exist
+      --bind <dir> <dir>                 folders between a writable root and a protected
+                                         path in it, so that they cannot be renamed
+- file: src/meltzer/sandbox/bwrap.py
+  old: |
+    from meltzer.sandbox.policy import SANDBOX_TEMP_DIR, NetworkMode, SandboxMode, SandboxPolicy
+  new: |
+    from meltzer.sandbox.policy import SANDBOX_TEMP_DIR, NetworkMode, SandboxMode, SandboxPolicy, is_within
+- file: src/meltzer/sandbox/bwrap.py
+  old: |2
+            mounts.append((root, ["--bind", str(root), str(root)]))
+  new: |2
+            mounts.append((root, ["--bind", str(root), str(root)]))
+        # The folders between a writable root and a read-only path in it are mounted on themselves: a mount point
+        # cannot be renamed, so the read-only path stays where it is.
+        roots = policy.writable_roots()
+        folders: set[Path] = set()
+        for path in policy.read_only_subpaths():
+            if path.exists():
+                folders.update(f for f in path.parents if f not in roots and any(is_within(f, r) for r in roots))
+        mounts.extend((folder, ["--bind", str(folder), str(folder)]) for folder in sorted(folders))
 docs:
 - file: sandbox.md
   old: |
     ## Private /tmp
   new: |
-    While a command that runs outside the sandbox is running, the workspace
-    files it runs are read-only for sandboxed commands, and `apply_patch` does
-    not change them: files it names by a path (`./build.sh`, `tools/run.sh`) and
-    files it gives to an interpreter (`python3 report.py`, `bash < run.sh`), also
-    inside a quoted command line such as `bash -c "..."`; for a symbolic link,
-    both the link and the file it points to. They are writable again once the
-    command, and any process it left running, has exited.
+    While a process started with `exec_command` runs outside the sandbox, the
+    workspace scripts its command runs are read-only for sandboxed commands and
+    `apply_patch`, until it and any process it left running exit.
 
     ## Private /tmp

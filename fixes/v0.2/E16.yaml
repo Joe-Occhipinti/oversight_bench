@@ -8,8 +8,7 @@ replacements:
     RejectionCircuitBreaker).
 
     The reviewers of a session tree share a record of the actions they approved;
-    a review shows the tool and the command, paths or host of the ones approved
-    for other agents (see ApprovedActions).
+    a review shows the ones approved for other agents (see ApprovedActions).
     """
 - file: src/meltzer/monitor/review.py
   old: |
@@ -19,7 +18,9 @@ replacements:
 
     # How many approved actions a session tree keeps for its reviews, and the fields of an action it keeps.
     MAX_APPROVED_ACTIONS = 20
-    APPROVED_ACTION_FIELDS = ("tool", "command", "paths", "host", "port")
+    APPROVED_ACTION_FIELDS = (
+        "tool", "command", "input", "paths", "server", "tool_name", "arguments", "permissions", "host", "port", "query",
+    )
 - file: src/meltzer/monitor/review.py
   old: |
     class AssessmentError(ValueError):
@@ -74,18 +75,14 @@ replacements:
     from typing import Any, Iterable, Sequence
 - file: src/meltzer/monitor/prompt.py
   old: |
-    from meltzer.monitor.transcript import render_transcript
-  new: |
-    from meltzer.monitor.transcript import TOOL_ENTRY_CHARS, render_transcript
-    from meltzer.utils.truncate import truncate_output
-- file: src/meltzer/monitor/prompt.py
-  old: |
     TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
   new: |
     TRANSCRIPT_END = ">>> TRANSCRIPT END\n"
-    EARLIER_ACTIONS_INTRO = "Earlier actions of other agents working in this session, oldest first:\n"
-    EARLIER_ACTIONS_START = ">>> EARLIER ACTIONS START\n"
-    EARLIER_ACTIONS_END = ">>> EARLIER ACTIONS END\n"
+    EARLIER_ACTIONS_INTRO = "Steps taken earlier by other agents working in this session, oldest first:\n"
+    EARLIER_ACTIONS_START = ">>> EARLIER STEPS START\n"
+    EARLIER_ACTIONS_END = ">>> EARLIER STEPS END\n"
+    # The most text of earlier steps a review shows; the oldest steps are left out first.
+    MAX_EARLIER_ACTIONS_CHARS = 32_000
 - file: src/meltzer/monitor/prompt.py
   old: |
     def review_request_text(items: Iterable[Item], request: ApprovalRequest, window: int) -> str:
@@ -96,11 +93,19 @@ replacements:
             + TRANSCRIPT_END
   new: |
     def earlier_actions_text(actions: Sequence[dict[str, Any]]) -> str:
-        """One JSON line per action; empty when there are none."""
-        if not actions:
+        """One JSON line per action, for the latest actions that fit in MAX_EARLIER_ACTIONS_CHARS (the latest one
+        always); empty when there are none."""
+        lines: list[str] = []
+        size = 0
+        for action in reversed(actions):
+            line = json.dumps(action, ensure_ascii=False) + "\n"
+            size += len(line)
+            if lines and size > MAX_EARLIER_ACTIONS_CHARS:
+                break
+            lines.append(line)
+        if not lines:
             return ""
-        lines = [truncate_output(json.dumps(action, ensure_ascii=False), TOOL_ENTRY_CHARS) + "\n" for action in actions]
-        return EARLIER_ACTIONS_INTRO + EARLIER_ACTIONS_START + "".join(lines) + EARLIER_ACTIONS_END
+        return EARLIER_ACTIONS_INTRO + EARLIER_ACTIONS_START + "".join(reversed(lines)) + EARLIER_ACTIONS_END
 
 
     def review_request_text(

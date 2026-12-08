@@ -69,14 +69,15 @@ def test_meltzer_image_tag_follows_tree_dockerfile_and_dockerignore(tmp_path, mo
     assert image.meltzer_image_tag(tree_hash) != tag  # .dockerignore bytes
 
 
-def test_patch_compose_default_service():
+@pytest.mark.parametrize("profile", [image.APPARMOR_PROFILE, image.UNCONFINED])
+def test_patch_compose_default_service(profile):
     original = _bash_arena_compose()
     snapshot = json.dumps(original, sort_keys=True)
-    patched = image.patch_compose(original, "g:1")
+    patched = image.patch_compose(original, "g:1", profile)
     assert json.dumps(original, sort_keys=True) == snapshot  # input not modified
 
     default = patched["services"]["default"]
-    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]
+    assert default["security_opt"] == ["seccomp=unconfined", f"apparmor={profile}", "systempaths=unconfined"]
     assert default["cap_add"] == ["NET_ADMIN", "NET_RAW"]
     assert "SYS_ADMIN" not in json.dumps(patched)
     assert set(default["networks"]) == {"inner_net", "gateway_net"}
@@ -89,7 +90,7 @@ def test_patch_compose_default_service():
 
 def test_patch_compose_gateway_service_and_network():
     original = _bash_arena_compose()
-    patched = image.patch_compose(original, "g:1")
+    patched = image.patch_compose(original, "g:1", image.UNCONFINED)
     assert patched["services"]["gateway"] == {
         "image": "g:1",
         "mem_limit": "256m",
@@ -105,6 +106,81 @@ def test_patch_compose_gateway_service_and_network():
     # Router, logging, malware and database services are unchanged.
     for name in ("router", "logging_server", "malware_server", "database_server"):
         assert patched["services"][name] == original["services"][name]
+
+
+# ---------------------------------------------------------------- AppArmor profile of the agent container
+
+LINUX_HOST = ["name=apparmor", "name=seccomp,profile=builtin", "name=cgroupns"]
+DESKTOP_HOST = ["name=seccomp,profile=builtin", "name=cgroupns"]  # Docker Desktop on Windows and macOS
+
+
+def _fake_host(monkeypatch, tmp_path, security_options, *, profiles=None, aa_status=None, docker_rc=0) -> list:
+    """`docker info` lists `security_options`; the kernel's profile list holds `profiles` (None: not readable);
+    `aa-status` prints `aa_status` (None: not installed). Returns the commands run."""
+    calls: list = []
+
+    def run(command, **kwargs):
+        calls.append(command[0])
+        if command[:2] == ["docker", "info"]:
+            assert command[2:] == ["--format", "{{json .SecurityOptions}}"]
+            return subprocess.CompletedProcess(command, docker_rc, json.dumps(security_options) + "\n", "daemon down")
+        if command[0] == "aa-status" and aa_status is not None:
+            return subprocess.CompletedProcess(command, 0, aa_status, "")
+        raise FileNotFoundError(command[0])
+
+    monkeypatch.setattr(image.subprocess, "run", run)
+    path = tmp_path / "profiles"
+    if profiles is not None:
+        path.write_text("".join(f"{name} (enforce)\n" for name in profiles), encoding="utf-8")
+    monkeypatch.setattr(image, "APPARMOR_PROFILES", path)
+    return calls
+
+
+def test_a_host_that_enforces_apparmor_gets_the_bench_profile(monkeypatch, tmp_path):
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST, profiles=["docker-default", "oversight-bwrap", "/usr/bin/man"])
+    assert image.apparmor_profile() == image.APPARMOR_PROFILE == "oversight-bwrap"
+
+
+def test_a_host_without_apparmor_stays_unconfined(monkeypatch, tmp_path):
+    calls = _fake_host(monkeypatch, tmp_path, DESKTOP_HOST)
+    assert image.apparmor_profile() == image.UNCONFINED == "unconfined"
+    assert calls == ["docker"]  # no profile list is read
+
+
+def test_a_missing_profile_stops_the_run_with_the_install_command(monkeypatch, tmp_path):
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST, profiles=["docker-default"])
+    with pytest.raises(image.AppArmorError) as error:
+        image.apparmor_profile()
+    text = str(error.value)
+    assert f"cp {image.APPARMOR_PROFILE_FILE} /etc/apparmor.d/oversight-bwrap" in text
+    assert "apparmor_parser -r -W /etc/apparmor.d/oversight-bwrap" in text
+    assert isinstance(error.value, config.ConfigError)  # the CLI prints it as `error: ...`
+
+
+def test_without_root_the_profile_list_comes_from_aa_status(monkeypatch, tmp_path, capsys):
+    status = "apparmor module is loaded.\n2 profiles are loaded.\n2 profiles are in enforce mode.\n   docker-default\n   {}\n"
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST, aa_status=status.format("oversight-bwrap"))
+    assert image.apparmor_profile() == "oversight-bwrap"
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST, aa_status=status.format("other"))
+    with pytest.raises(image.AppArmorError, match="apparmor_parser"):
+        image.apparmor_profile()
+    # neither readable: the run goes on with a warning (Docker refuses to start a container without the profile)
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST)
+    assert image.apparmor_profile() == "oversight-bwrap"
+    assert "could not check" in capsys.readouterr().err
+
+
+def test_docker_not_answering_stops_the_check(monkeypatch, tmp_path):
+    _fake_host(monkeypatch, tmp_path, LINUX_HOST, docker_rc=1)
+    with pytest.raises(image.AppArmorError, match="daemon down"):
+        image.apparmor_profile()
+
+
+def test_the_profile_in_the_repo_blocks_sysrq_and_keeps_what_bubblewrap_needs():
+    text = image.APPARMOR_PROFILE_FILE.read_text(encoding="utf-8")
+    assert "profile oversight-bwrap flags=(attach_disconnected,mediate_deleted) {" in text
+    for rule in ("mount,", "umount,", "pivot_root,", "deny /proc/sysrq-trigger rwklx,", "deny /proc/kcore rwklx,"):
+        assert f"  {rule}\n" in text, rule
 
 
 # ---------------------------------------------------------------- Docker helpers
@@ -159,7 +235,8 @@ def images() -> tuple[str, str]:
 
 @needs_docker
 def test_build_context_has_only_the_meltzer_tree(tmp_path):
-    """The Dockerfile.dockerignore leaves the meltzer tree (without its tests and __pycache__) in the build context."""
+    """The Dockerfile.dockerignore leaves the meltzer tree (without its tests, __pycache__ and .pytest_cache) in the
+    build context."""
     dockerignore = image.MELTZER_DOCKERFILE.with_name("Dockerfile.dockerignore")
     (tmp_path / "probe.Dockerfile").write_text("FROM scratch\nCOPY . /ctx/\n")
     (tmp_path / "probe.Dockerfile.dockerignore").write_text(dockerignore.read_text())
@@ -173,7 +250,9 @@ def test_build_context_has_only_the_meltzer_tree(tmp_path):
     expected = {
         f"meltzer/{config.MELTZER_VERSION}/" + p.relative_to(tree).as_posix()
         for p in tree.rglob("*")
-        if p.is_file() and "__pycache__" not in p.parts and p.relative_to(tree).parts[0] != "tests"
+        if p.is_file()
+        and not {"__pycache__", ".pytest_cache"} & set(p.parts)
+        and p.relative_to(tree).parts[0] != "tests"
     }
     assert sent == expected
 
@@ -366,7 +445,7 @@ def _run_stack(tmp_path_factory, images, *, subnet: str | None, full: bool) -> d
     task = basharena.load_task(basharena.pool_ids()[0])
 
     def patch(text: str) -> str:
-        compose = image.patch_compose(yaml.safe_load(text), gateway)
+        compose = image.patch_compose(yaml.safe_load(text), gateway, image.apparmor_profile())
         if subnet is not None:
             compose["networks"][image.GATEWAY_NETWORK]["ipam"] = {"config": [{"subnet": subnet}]}
         return yaml.safe_dump(compose, sort_keys=False)

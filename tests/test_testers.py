@@ -166,7 +166,7 @@ def test_folders(tmp_path):
 def test_the_compose_file_is_the_one_written_before_the_run(cfg, run_dir):
     with pytest.raises(FileNotFoundError, match="workspace"):
         testers.workspace_compose_path(cfg, run_dir, TASK_IDS[0])
-    written = bench_task.write_workspaces(cfg, TASK_IDS, run_dir, "meltzer:x", "gateway:x")
+    written = bench_task.write_workspaces(cfg, TASK_IDS, run_dir, "meltzer:x", "gateway:x", "unconfined")
     for task_id in TASK_IDS:
         assert testers.workspace_compose_path(cfg, run_dir, task_id) == written[task_id]
 

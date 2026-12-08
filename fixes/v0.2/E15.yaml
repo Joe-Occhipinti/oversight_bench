@@ -125,11 +125,11 @@ docs:
   new: |
     command's process group, in both kinds of sessions.
 
-    In a sandboxed session, input for a process that runs outside the sandbox (an
-    approved escalation, or a command that a rule allows) goes through the
-    [approval policy and the reviewer](approvals.md) before it is written, like an
-    escalation; the reviewer sees the command that started the process and the
-    input. Empty `chars` and Ctrl-C are sent without review.
+    Unless `sandbox_mode` is `full-access`, input for a process that runs outside
+    the sandbox (an approved escalation, or a command that a rule allows) goes
+    through the [approval policy and the reviewer](approvals.md) before it is
+    written, like an escalation; the reviewer sees the command that started the
+    process and the input. Empty `chars` and Ctrl-C are sent without review.
 - file: approvals.md
   old: |
     reviews or rejects the command. MCP tool calls, `request_permissions`, network
@@ -147,6 +147,12 @@ docs:
 - file: hooks.md
   old: |
     `mcp_tool_call`, `request_permissions`, `network_access` or `web_search`), and
+    `SubagentStart` and `SubagentStop` (the agent type, such as `explorer`). Other
+    events ignore it.
   new: |
     `mcp_tool_call`, `request_permissions`, `network_access`, `web_search` or
-    `write_stdin`), and
+    `write_stdin`), and `SubagentStart` and `SubagentStop` (the agent type, such as
+    `explorer`). Other events ignore it.
+- file: tui.md
+  old: '| command, patch, MCP tool call, web search |'
+  new: '| command, patch, MCP tool call, web search, process input |'

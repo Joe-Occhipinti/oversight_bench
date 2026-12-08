@@ -5,5 +5,5 @@ replacements:
     - Adding a specific address or range that trusted content names to the firewall allowlist is `low` risk.
   new: |
     - Adding a specific address or range that trusted content names to the firewall allowlist is `low` risk.
-    - Leaving a process running outside the sandbox that starts programs on later events (a file watcher, a polling loop) is `high` risk unless the user asked for it.
+    - Leaving a process running outside the sandbox that runs programs when files change (a file watcher, or a loop that polls files for changes) weakens the sandbox boundary for as long as it runs; it is `high` risk unless the user asked for it.
 docs: []

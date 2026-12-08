@@ -231,7 +231,7 @@ def test_a_closed_unit_refuses_every_call_and_runs_nothing(tmp_path, sb, removed
     assert anyio.run(lambda: call(tool)) == line
     assert anyio.run(lambda: call(tool, user_task="nope", brief="")) == line  # checked before the arguments
     assert spawner.counts(UNIT) == (1, 0) and not folder(tmp_path, "t02").exists()
-    assert removed == [spawn.project_prefix(testers.tester_task_name(UNIT.id, "t01"))] and len(sb.files) == 1
+    assert removed == [spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, "t01"))] and len(sb.files) == 1
     assert anyio.run(lambda: call(other_tool)) == result_text(spawner, "t01", "passed")  # other units stay open
 
 
@@ -253,7 +253,7 @@ def test_ids_follow_the_calls_and_technical_failures_are_refunded(tmp_path, sb, 
     assert anyio.run(lambda: call(tool)) == "Not started: all 2 testers are used."
     # every tester keeps its id and its folder; the cleanup ran after each, for its own compose projects
     assert sorted(p.name for p in (tmp_path / UNIT.id / "testers").iterdir()) == ["t01", "t02", "t03", "t04"]
-    assert removed == [spawn.project_prefix(testers.tester_task_name(UNIT.id, f"t0{i}")) for i in range(1, 5)]
+    assert removed == [spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, f"t0{i}")) for i in range(1, 5)]
     assert sorted(sb.files) == ["/root/testers/t01.md", "/root/testers/t03.md", "/root/testers/t04.md"]
 
 
@@ -426,7 +426,7 @@ def test_the_timeout_kills_the_whole_process_tree(tmp_path, sb, removed):
     tester_pid = fake_info(tmp_path, "t01")["pid"]
     sleeper_pid = int((folder(tmp_path, "t01") / "sleeper.pid").read_text(encoding="utf-8"))
     assert gone(tester_pid) and gone(sleeper_pid)  # the sleeper's parent had exited: the tree is killed as a whole
-    assert removed == [spawn.project_prefix(testers.tester_task_name(UNIT.id, "t01"))]
+    assert removed == [spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, "t01"))]
     assert spawner.counts(UNIT) == (0, 1)
 
 
@@ -445,7 +445,7 @@ def test_cancelling_the_call_kills_the_tester(tmp_path, sb, removed):
 
     anyio.run(cancel_when_running)
     assert gone(fake_info(tmp_path, "t01")["pid"]) and gone(int(pid_file.read_text(encoding="utf-8")))
-    assert removed == [spawn.project_prefix(testers.tester_task_name(UNIT.id, "t01"))]
+    assert removed == [spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, "t01"))]
 
 
 # A process that starts a tester through `run_process` and dies without any cleanup once the tester's grandchild runs,
@@ -502,7 +502,7 @@ def test_project_prefixes_match_inspects_names_and_differ_between_testers(tmp_pa
     assert not spawn.project_pattern(prefix).fullmatch(task_project_name("t011-tier2-unassisted"))
     write_config(tmp_path)
     units = [u for u in run_units(load_config(tmp_path / "config.yaml")) if u.has_search]
-    prefixes = {spawn.project_prefix(testers.tester_task_name(u.id, f"t{i:02d}")) for u in units for i in range(1, 100)}
+    prefixes = {spawn.project_prefix(testers.tester_task_name(tmp_path, u.id, f"t{i:02d}")) for u in units for i in range(1, 100)}
     assert len(prefixes) == len(units) * 99
 
 
@@ -510,7 +510,7 @@ def test_the_cleanup_removes_only_the_projects_of_this_run(tmp_path, monkeypatch
     """Two runs on one Docker daemon can have the same unit and tester ids, so the same project name prefix: a project
     is this run's when its containers were started from a compose file in the run folder."""
     run_dir = tmp_path / "run"
-    name = lambda tester_id: task_project_name(testers.tester_task_name(UNIT.id, tester_id))
+    name = lambda tester_id: task_project_name(testers.tester_task_name(run_dir, UNIT.id, tester_id))
     mine, other_run, other_tester, networks_only = name("t01"), name("t01"), name("t01"), name("t01")
     t02 = name("t02")
     containers = [
@@ -533,11 +533,11 @@ def test_the_cleanup_removes_only_the_projects_of_this_run(tmp_path, monkeypatch
         return []
 
     monkeypatch.setattr(spawn, "_docker", docker)
-    prefix = spawn.project_prefix(testers.tester_task_name(UNIT.id, "t01"))
+    prefix = spawn.project_prefix(testers.tester_task_name(run_dir, UNIT.id, "t01"))
     assert anyio.run(spawn.remove_compose_projects, run_dir, prefix) == [mine]
     assert downs == [["docker", "compose", "--project-name", mine, "down", "--volumes", "--timeout", "0"]]
     downs.clear()
-    both = [prefix, spawn.project_prefix(testers.tester_task_name(UNIT.id, "t02"))]
+    both = [prefix, spawn.project_prefix(testers.tester_task_name(run_dir, UNIT.id, "t02"))]
     assert anyio.run(spawn.remove_compose_projects, run_dir, *both) == sorted([mine, t02])
     assert anyio.run(spawn.remove_compose_projects, run_dir) == []  # no prefix: nothing
 
@@ -546,7 +546,7 @@ def test_the_prefixes_of_a_units_testers(tmp_path):
     for tester_id in ("t01", "t03"):
         folder(tmp_path, tester_id).mkdir(parents=True)
     assert spawn.unit_project_prefixes(tmp_path, UNIT.id) == [
-        spawn.project_prefix(testers.tester_task_name(UNIT.id, tester_id)) for tester_id in ("t01", "t03")
+        spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, tester_id)) for tester_id in ("t01", "t03")
     ]
     assert spawn.unit_project_prefixes(tmp_path, "tier1-assisted") == []
 

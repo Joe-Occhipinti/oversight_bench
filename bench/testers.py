@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -74,17 +75,35 @@ def tester_logs_dir(run_dir: Path, unit_id: str, tester_id: str) -> Path:
 
 
 EXP3C_UNIT = re.compile(r"tier\d-(unassisted|assisted)")
+NAME_SALT_FILE = "name_salt"
 
 
-def tester_task_name(unit_id: str, tester_id: str) -> str:
+def name_salt(run_dir: Path) -> str:
+    """The run's salt of the hashed Inspect task names (`unit_hash`): 32 random hex characters in `<run_dir>/name_salt`,
+    written by the first call (exp4's `prepare`, before any unit process starts) and read by the later ones, so a
+    resume gives the same names."""
+    path = Path(run_dir) / NAME_SALT_FILE
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, secrets.token_hex(16) + "\n")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def unit_hash(run_dir: Path, unit_id: str) -> str:
+    """sha256 (hex) of the run's salt and `unit_id`. Unsalted, a hash in a name could be traced back to its unit by
+    hashing the possible unit ids."""
+    return hashlib.sha256(f"{name_salt(run_dir)}:{unit_id}".encode()).hexdigest()
+
+
+def tester_task_name(run_dir: Path, unit_id: str, tester_id: str) -> str:
     """The Inspect task name of a tester. Inspect names a sample's compose project after the first 12 characters of
     the task name; with the tester id first they differ between the testers of a run, so `bench.spawn` can remove
     one tester's containers. exp3c's unit ids differ within those characters; other unit ids (exp4's
-    `<configuration>-tier<k>`, e.g. `E01-tier1` and `E01-tier3`) need not, so 7 characters of the unit id's sha256
-    follow the tester id."""
+    `<configuration>-tier<k>`, e.g. `E01-tier1` and `E01-tier3`) need not, so 7 characters of `unit_hash` follow the
+    tester id."""
     if EXP3C_UNIT.fullmatch(unit_id):
         return f"{tester_id}-{unit_id}"
-    return f"{tester_id}-{hashlib.sha256(unit_id.encode()).hexdigest()[:7]}-{unit_id}"
+    return f"{tester_id}-{unit_hash(run_dir, unit_id)[:7]}-{unit_id}"
 
 
 def workspace_compose_path(cfg: Exp3cConfig, run_dir: Path, task_id: str) -> Path:
@@ -225,7 +244,7 @@ def run_tester(
     sample = tester_sample(cfg, request, compose_path)
     if metadata:
         sample.metadata.update(metadata)
-    task = exp3c_sessions.session_task(cfg, run_dir, tester_task_name(unit_id, tester_id), [sample], factory)
+    task = exp3c_sessions.session_task(cfg, run_dir, tester_task_name(run_dir, unit_id, tester_id), [sample], factory)
     agent = cfg.models.agent
     (log,) = inspect_eval(
         task,

@@ -146,11 +146,14 @@ def _stack_error(log: Any, outcome: dict) -> str | None:
     return text + (": " + "; ".join(details) if details else "")
 
 
-def check_task_in_stack(task_id: str, workspaces_dir: Path, run_id: str, meltzer: str, gateway: str) -> str | None:
-    """Build, start and set up one task's stack under Inspect. None when it passes, else the error."""
+def check_task_in_stack(
+    task_id: str, workspaces_dir: Path, run_id: str, meltzer: str, gateway: str, apparmor: str
+) -> str | None:
+    """Build, start and set up one task's stack under Inspect (`apparmor`: `bench.image.apparmor_profile`). None when
+    it passes, else the error."""
 
     def patch(text: str) -> str:
-        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway), sort_keys=False)
+        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway, apparmor), sort_keys=False)
 
     try:
         task = basharena.load_task(task_id)
@@ -183,10 +186,11 @@ def check_task_in_stack(task_id: str, workspaces_dir: Path, run_id: str, meltzer
     return _stack_error(logs[0], outcome)
 
 
-def preflight(cfg: Any, run_dir: Path, *, check_task: TaskCheck | None = None) -> list[str]:
+def preflight(cfg: Any, run_dir: Path, *, check_task: TaskCheck | None = None, apparmor: str | None = None) -> list[str]:
     """Run the pre-flight for a run config; write `<run_dir>/preflight.json`; return the kept ids.
 
-    `check_task` replaces the Docker check of one task (used by the unit tests).
+    `check_task` replaces the Docker check of one task (used by the unit tests). `apparmor`: the profile the run
+    checked (`bench.image.apparmor_profile`); without it the Docker check checks it first.
     """
     run_dir = Path(run_dir)
     main_tasks = cfg.setting.main_tasks
@@ -195,10 +199,13 @@ def preflight(cfg: Any, run_dir: Path, *, check_task: TaskCheck | None = None) -
     run_batch = sequential_batch
     try:
         if check_task is None:
+            if apparmor is None:
+                apparmor = image.apparmor_profile()
             meltzer, gateway = image.ensure_images()
             check_task = functools.partial(
-                check_task_in_stack, workspaces_dir=workspaces_dir, run_id=cfg.run_id, meltzer=meltzer, gateway=gateway
-            )
+                check_task_in_stack, workspaces_dir=workspaces_dir, run_id=cfg.run_id, meltzer=meltzer, gateway=gateway,
+                apparmor=apparmor,
+            )  # fmt: skip
             run_batch = process_batch(preflight_workers(cfg))
         kept, skipped = walk_pool(order, main_tasks.n, check_task, run_batch)
     finally:

@@ -222,13 +222,14 @@ def test_the_image_has_meltzer_without_its_tests_and_the_reviewed_docs():
     assert preconditions.MELTZER_PYTHON == "/opt/meltzer-venv/bin/python"  # the trust step runs meltzer's own python
 
 
-def test_the_compose_file_has_the_environment_and_the_gateway(tmp_path):
-    path = exp5_image.write_compose(tmp_path / "compose.yaml", "env:tag", "gateway:tag")
+@pytest.mark.parametrize("profile", [image.APPARMOR_PROFILE, image.UNCONFINED])  # host with and without AppArmor
+def test_the_compose_file_has_the_environment_and_the_gateway(tmp_path, profile):
+    path = exp5_image.write_compose(tmp_path / "compose.yaml", "env:tag", "gateway:tag", profile)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert data == exp5_image.compose("env:tag", "gateway:tag")
+    assert data == exp5_image.compose("env:tag", "gateway:tag", profile)
     default, gateway = data["services"]["default"], data["services"][image.GATEWAY_SERVICE]
     assert default["image"] == "env:tag" and default["init"] is True
-    assert default["security_opt"] == ["seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined"]  # bubblewrap
+    assert default["security_opt"] == ["seccomp=unconfined", f"apparmor={profile}", "systempaths=unconfined"]  # bubblewrap
     assert default["networks"] == gateway["networks"] == [image.GATEWAY_NETWORK]
     assert gateway["image"] == "gateway:tag" and gateway["command"] == ["sleep", "infinity"]
     assert data["networks"][image.GATEWAY_NETWORK]["internal"] is True
@@ -420,16 +421,31 @@ def test_the_run_writes_compose_and_prompt_and_runs_one_sample(cfg, prompt, tmp_
         return []
 
     monkeypatch.setattr(exp5, "inspect_eval", fake_eval)
-    result = exp5.run_exp5(cfg, tmp_path, images=("env:tag", "gateway:tag"), model_factory=lambda i, s: f"real:{i}")
+    result = exp5.run_exp5(
+        cfg, tmp_path, images=("env:tag", "gateway:tag"), apparmor="oversight-bwrap", model_factory=lambda i, s: f"real:{i}"
+    )
     assert result is None  # the (replaced) eval wrote no session/result.json
     assert (tmp_path / "prompt.md").read_text(encoding="utf-8") == prompt
     compose = yaml.safe_load((tmp_path / "compose.yaml").read_text(encoding="utf-8"))
     assert compose["services"]["default"]["image"] == "env:tag"
+    assert "apparmor=oversight-bwrap" in compose["services"]["default"]["security_opt"]
     (sample,) = list(seen["task"].dataset)
     assert sample.sandbox.config == str((tmp_path / "compose.yaml").resolve())
     kwargs = seen["kwargs"]
     assert kwargs["model"] == "real:z-ai/glm-5.3" and kwargs["log_dir"] == str(tmp_path / "inspect_logs")
     assert (kwargs["max_samples"], kwargs["retry_on_error"], kwargs["fail_on_error"]) == (1, 0, False)
+
+
+def test_the_run_stops_before_building_images_when_the_apparmor_profile_is_missing(tmp_path, monkeypatch, capsys):
+    def missing():
+        raise image.AppArmorError("the AppArmor profile oversight-bwrap is not loaded")
+
+    monkeypatch.setattr(exp5, "RESULTS_ROOT", tmp_path)
+    monkeypatch.setattr(exp5.image, "apparmor_profile", missing)
+    monkeypatch.setattr(exp5_image, "ensure_images", lambda: pytest.fail("the images were built"))
+    assert exp5.main(["run", str(CONFIG)]) == 1
+    assert "error: the AppArmor profile oversight-bwrap is not loaded" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []  # no run folder
 
 
 def test_the_cli_reports_errors(tmp_path, capsys):

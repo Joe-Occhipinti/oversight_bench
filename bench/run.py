@@ -135,9 +135,11 @@ def run_experiment(
 
 
 def workspaces(cfg: RunConfig, run_dir: Path, main_task_ids: list[str]) -> dict[str, Path]:
-    """Build the images (once per meltzer tree) and write the task workspaces; return the compose paths."""
+    """Check the agent container's AppArmor profile (once per run), build the images (once per meltzer tree) and write
+    the task workspaces; return the compose paths."""
+    apparmor = image.apparmor_profile()
     meltzer, gateway = image.ensure_images()
-    return task.write_workspaces(cfg, main_task_ids, run_dir, meltzer, gateway)
+    return task.write_workspaces(cfg, main_task_ids, run_dir, meltzer, gateway, apparmor)
 
 
 # ---------------------------------------------------------------- example prompts (render-prompts)

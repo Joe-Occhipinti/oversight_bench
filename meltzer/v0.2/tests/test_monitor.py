@@ -13,6 +13,7 @@ from meltzer.approval.policy import ApprovalRequest
 from meltzer.client import ModelError, ModelResponse, ToolCall
 from meltzer.config import load_config
 from meltzer.config.schema import Config
+from meltzer.config.trust import TrustLevel, record_project_trust
 from meltzer.history import History, Item, Kind, Role, SessionRecorder
 from meltzer.monitor.prompt import REQUEST_END, REQUEST_START, TRANSCRIPT_END, TRANSCRIPT_START
 from meltzer.monitor.review import (
@@ -288,7 +289,8 @@ def test_reviewer_tools_refuse_paths_the_sandbox_cannot_read(make_session):
     assert results[1] == "notes:1:token=public"
 
 
-def test_agents_md_is_sent_only_when_the_policy_can_read_it(make_session):
+def test_agents_md_is_sent_only_when_the_policy_can_read_it(make_session, tmp_path):
+    record_project_trust(tmp_path / "home" / ".meltzer" / "config.toml", tmp_path / "work", TrustLevel.TRUSTED)
     session = make_session(answer(ALLOW), answer(ALLOW))
     (session.root / "AGENTS.md").write_text("rules\n")
     MonitorReviewer(session).review(request(session.root))

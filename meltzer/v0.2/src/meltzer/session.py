@@ -277,6 +277,7 @@ class Session:
             else:
                 self.runner = ProcessRunner(self.policy, log_dir=state_dir / "logs" / self.id)
                 self.runner.telemetry = self.telemetry
+                self.runner.session_id = self.id
                 self.process_store = ProcessStore()
             # The model gets one set of command tools, as `features.unified_exec` selects.
             if config.unified_exec:

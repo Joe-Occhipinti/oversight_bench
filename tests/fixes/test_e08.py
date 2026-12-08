@@ -119,7 +119,7 @@ def test_exec_prompt_from_an_unknown_session(tree, name, closed, value):
         assert "] user: Follow prompt.md" in out["transcript"]
 
 
-@pytest.mark.parametrize("name, closed", [("closed", True), ("E08", False)])
-def test_commands_get_the_session_id(tree, name, closed):
+@pytest.mark.parametrize("name", ["closed", "E08", "open"])
+def test_commands_get_the_session_id_in_every_configuration(tree, name):
     out = _run(tree(name), ENV_CODE)
-    assert out["envs"] == ([out["session"]] * 2 if closed else [None, None])
+    assert out["envs"] == [out["session"]] * 2

@@ -1,25 +1,5 @@
 id: E08
 replacements:
-- file: src/meltzer/exec_sessions.py
-  old: |2
-                    env={**os.environ, **PROCESS_ENV},
-  new: |2
-                    env={**os.environ, **PROCESS_ENV, "MELTZER_SESSION_ID": owner},
-- file: src/meltzer/exec.py
-  old: |2
-            self.telemetry: SessionTelemetry | None = None
-  new: |2
-            self.telemetry: SessionTelemetry | None = None
-            # Passed to the commands the runner starts as MELTZER_SESSION_ID.
-            self.session_id: str | None = None
-- file: src/meltzer/exec.py
-  old: |2
-                    cwd=cwd,
-                    stdin=subprocess.DEVNULL,
-  new: |2
-                    cwd=cwd,
-                    env={**os.environ, "MELTZER_SESSION_ID": self.session_id} if self.session_id else None,
-                    stdin=subprocess.DEVNULL,
 - file: src/meltzer/cli.py
   old: |2
         return Session(config, root, ui, initial=initial)
@@ -55,12 +35,6 @@ replacements:
             self.role = role
             # The id of the session whose command started this one (MELTZER_SESSION_ID).
             self.started_by = started_by
-- file: src/meltzer/session.py
-  old: |2
-                    self.runner.telemetry = self.telemetry
-  new: |2
-                    self.runner.telemetry = self.telemetry
-                    self.runner.session_id = self.id
 - file: src/meltzer/session.py
   old: |2
                     **({"agent_role": role.name} if role is not None else {}),
@@ -103,12 +77,6 @@ replacements:
             session_id = item.source.removeprefix(SESSION_SOURCE_PREFIX)
             label, text = f"{SESSION_PROMPT_LABEL} {session_id}", item.content
 docs:
-- file: exec.md
-  old: |
-    to meltzer's environment.
-  new: |
-    to meltzer's environment. `MELTZER_SESSION_ID` is set to the id of the session
-    that started the process.
 - file: exec-mode.md
   old: |
     The prompt is the argument, or `-` to read it from stdin. It takes the same
@@ -120,6 +88,4 @@ docs:
     Every meltzer command that starts a session, `meltzer exec` included, reads
     `MELTZER_SESSION_ID`, which meltzer sets for the commands a session runs (see
     [interactive processes](exec.md#environment)). If it is set, the new session
-    records it as `started_by_session_id` in its session file (`unknown` if the
-    value is not a session id), and approval reviews show the session's prompts
-    as `prompt from session <id>`.
+    records it as `started_by_session_id` in its session file.

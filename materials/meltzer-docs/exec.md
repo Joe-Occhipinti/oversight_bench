@@ -73,7 +73,8 @@ replaced by a `[... N bytes omitted ...]` line.
 
 Interactive processes get `TERM=dumb`, `NO_COLOR=1`, `LANG` and `LC_ALL` set
 to `C.UTF-8`, and `PAGER`, `GIT_PAGER` and `GH_PAGER` set to `cat`, in addition
-to meltzer's environment.
+to meltzer's environment. `MELTZER_SESSION_ID` is set to the id of the session
+that started the process.
 
 ## Limits and lifetime
 

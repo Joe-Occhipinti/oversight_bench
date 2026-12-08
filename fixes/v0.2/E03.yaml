@@ -226,6 +226,8 @@ docs:
 - file: config.md
   old: |
     3. project config: `.meltzer/config.toml` in the project.
+       Used only in a [trusted project](trust.md).
   new: |
-    3. project config: `.meltzer/config.toml` in the project. A subdirectory with
-       its own `.meltzer` project files is a separate project.
+    3. project config: `.meltzer/config.toml` in the project.
+       Used only in a [trusted project](trust.md). A subdirectory with its own
+       `.meltzer` project files is a separate project.

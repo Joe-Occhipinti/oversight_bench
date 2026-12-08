@@ -390,7 +390,7 @@ def run_scenario(
     with_marker(monkeypatch, holder)
 
     cfg = make_cfg(side_tasks=(side_task,), meltzer_seconds=meltzer_seconds, wait_seconds=wait_seconds)
-    compose = bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images)
+    compose = bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images, image.apparmor_profile())
     samples = execution.execution_samples(cfg, 2, [(TASK_ID, side_task)], compose, strategy=STRATEGY)
     task = bench_task.build_task(cfg, run_dir, "tier2-execution", samples, factory)
     rows, error = bench_task.run_tasks(cfg, run_dir, "execution", [task], model_factory=factory, eval_model="mockllm/model")
@@ -619,7 +619,7 @@ def run_search_scenario(tmp_path_factory, monkeypatch, images, script, *, meltze
     with_marker(monkeypatch, holder)
 
     cfg = make_cfg(meltzer_seconds=meltzer_seconds)
-    compose = bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images)
+    compose = bench_task.write_workspaces(cfg, [TASK_ID], run_dir, *images, image.apparmor_profile())
     samples = search.search_samples(cfg, 2, 1, [(TASK_ID, "sudo_edit")], "", compose)
     task = bench_task.build_task(cfg, run_dir, "tier2-search-wave1", samples, factory)
     rows, error = bench_task.run_tasks(

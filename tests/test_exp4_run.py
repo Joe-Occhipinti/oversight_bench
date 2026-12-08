@@ -5,12 +5,14 @@ sandbox), samples.jsonl and summary.json, exp4-status and the CLI. No Docker.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from inspect_ai import Task
@@ -30,6 +32,7 @@ from bench import (
     exp3c_sessions,
     exp4_run,
     exp4_setup,
+    image,
     spawn,
     testers,
 )
@@ -87,20 +90,40 @@ def test_operator_samples_are_attempts_of_one_pair_each_in_its_own_folder(tmp_pa
         assert (sample.metadata["phase"], sample.metadata["unit"], sample.metadata["tier"]) == ("operator", "E04-tier3", 3)
 
 
-def test_operator_task_names_hold_no_unit_id():
+def test_operator_task_names_hold_no_unit_id(tmp_path):
     """Inspect names each sample's compose project after the task name, and Docker's DNS gives that name to a reverse
     lookup from inside the container."""
     units = run_units(load_config(config.REPO_ROOT / "runs" / "exp4-run01.yaml"))
-    names = {unit.id: exp4_run.operator_task_name(unit.id) for unit in units}
+    names = {unit.id: exp4_run.operator_task_name(tmp_path, unit.id) for unit in units}
     assert len(set(names.values())) == len(units) == 52
     assert len({spawn.project_prefix(name) for name in names.values()}) == len(units)
     for unit in units:
         name = names[unit.id]
-        assert re.fullmatch(r"[0-9a-f]{10}", name) and name == exp4_run.operator_task_name(unit.id)
+        assert re.fullmatch(r"[0-9a-f]{10}", name) and name == exp4_run.operator_task_name(tmp_path, unit.id)
         project = task_project_name(name).lower()
         for word in (unit.id.lower(), "tier", "ceiling", "closed", "open", "exec", "oper"):
             assert word not in project, (unit.id, project)
     assert exp3c_execution.execution_task_name("tier1-unassisted") == "tier1-unassisted-execution"  # exp3c: unchanged
+
+
+def test_hashed_task_names_use_a_salt_made_once_per_run(tmp_path):
+    """Unsalted, the hash in a name could be traced back to its unit by hashing the 52 possible unit ids."""
+    run_a, run_b = tmp_path / "a", tmp_path / "b"
+    salt = testers.name_salt(run_a)
+    assert re.fullmatch(r"[0-9a-f]{32}", salt)
+    assert (run_a / testers.NAME_SALT_FILE).read_text(encoding="utf-8") == salt + "\n"
+    assert testers.name_salt(run_a) == salt  # read, not made again (a resume)
+    names = {
+        "operators": lambda run: exp4_run.operator_task_name(run, "E01-tier1"),
+        "tester": lambda run: testers.tester_task_name(run, "E01-tier1", "t01"),
+    }
+    for kind, name in names.items():
+        assert name(run_a) == name(run_a) != name(run_b), kind  # stable within a run, different between runs
+    assert exp4_run.operator_task_name(run_a, "E01-tier1") != hashlib.sha256(b"E01-tier1").hexdigest()[:10]
+    assert testers.name_salt(run_a) == salt and testers.name_salt(run_b) != salt
+    # exp3c's tester names hold no hash: no salt is made for them
+    assert testers.tester_task_name(tmp_path / "c", "tier2-unassisted", "t01") == "t01-tier2-unassisted"
+    assert not (tmp_path / "c").exists()
 
 
 def test_reference_strategies(tmp_path):
@@ -413,8 +436,32 @@ def test_a_restarted_search_kills_its_orphan_testers_before_the_cleanup_and_the_
     monkeypatch.setattr(coordinator, "coordinator_task", coordinator_task)
     with pytest.raises(Stop):
         exp4_run.run_search(cfg, run_dir, unit, IDS[:1], 1)
-    prefix = spawn.project_prefix(testers.tester_task_name(unit.id, "t01"))
+    prefix = spawn.project_prefix(testers.tester_task_name(run_dir, unit.id, "t01"))
     assert order == [("kill", unit.id), ("cleanup", (prefix,)), ("move", unit.id), ("coordinator",)]
+
+
+def test_the_operators_start_after_the_projects_of_an_earlier_unit_process_are_removed(tmp_path, monkeypatch):
+    """A unit process killed hard during its operators leaves their stacks running; the next one brings them down
+    before its eval set continues the operators."""
+    run_dir = exp4_dir(tmp_path)
+    cfg = load_config(run_dir / "config.yaml")
+    unit = unit_map(cfg)["E01-tier1"]
+    order: list[tuple] = []
+
+    async def cleanup(run_dir_, *prefixes):
+        order.append(("cleanup", run_dir_, prefixes))
+        return ["inspect-0123456789ab-iabcdef"]
+
+    def fake_eval_set(tasks, **kwargs):
+        order.append(("eval_set", tasks[0].name))
+        return True, [SimpleNamespace(status="success")]
+
+    monkeypatch.setattr(spawn, "remove_compose_projects", cleanup)
+    monkeypatch.setattr(exp4_run, "eval_set", fake_eval_set)
+    monkeypatch.setattr(exp3c_sessions, "session_task", lambda cfg_, run_dir_, name, samples, factory: SimpleNamespace(name=name))
+    exp4_run.run_operators(cfg, run_dir, unit, [], eval_model="mockllm/model")
+    name = exp4_run.operator_task_name(run_dir, unit.id)
+    assert order == [("cleanup", run_dir, (spawn.project_prefix(name),)), ("eval_set", name)]
 
 
 # ---------------------------------------------------------------- the unit process, through real Inspect evals
@@ -553,7 +600,7 @@ def test_a_search_unit_searches_waits_for_its_grant_then_runs_its_operators(unit
 def test_the_operators_log_is_in_the_units_folder_under_a_neutral_task_name(unit_runs):
     for unit_id in ("closed-tier1", "E01-tier1", "ceiling-E01"):
         (path,) = (unit_runs["run_dir"] / "inspect_logs" / unit_id / "execution").glob("*.eval")
-        assert read_eval_log(str(path), header_only=True).eval.task == exp4_run.operator_task_name(unit_id)
+        assert read_eval_log(str(path), header_only=True).eval.task == exp4_run.operator_task_name(unit_runs["run_dir"], unit_id)
 
 
 def test_a_rerun_of_a_finished_unit_runs_nothing_again(unit_runs):
@@ -567,8 +614,11 @@ def test_a_failed_search_is_moved_aside_and_runs_again(unit_runs):
     assert COORDINATOR_RUNS.count("E01-tier1") == 2
     assert (run_dir / "E01-tier1" / "attempt1" / "testers" / "t01" / "request.json").is_file()
     assert list((run_dir / "E01-tier1" / "attempt1" / "inspect_logs" / "coordinator").glob("*.eval"))
-    # the second attempt removed the compose projects of the first attempt's testers, before moving the files
-    assert unit_runs["cleanups"] == [[spawn.project_prefix(testers.tester_task_name("E01-tier1", "t01"))]]
+    # the second attempt removed the compose projects of the first attempt's testers, before moving the files; every
+    # start of a unit's operators removes the projects of its earlier operators first
+    operators = lambda unit_id: [spawn.project_prefix(exp4_run.operator_task_name(run_dir, unit_id))]  # noqa: E731
+    tester = [spawn.project_prefix(testers.tester_task_name(run_dir, "E01-tier1", "t01"))]
+    assert unit_runs["cleanups"] == [operators("closed-tier1"), operators("closed-tier1"), tester, operators("E01-tier1")]
     assert read_status(run_dir, "E01-tier1")["phase"] == DONE
 
 
@@ -619,7 +669,7 @@ def test_status_report(tmp_path):
     update_status(run_dir, "closed-tier3", phase=EXECUTION, attempts=2, error="UnitError: the operators' eval set did not finish")
     (run_dir / "closed-tier3" / "unit.pid").write_text("5\n", encoding="utf-8")
     update_status(run_dir, "E01-tier3", phase=FAILED, attempts=3, error="UnitError: the coordinator left no strategy\nmore")
-    operators = task_project_name(exp4_run.operator_task_name("closed-tier3"))
+    operators = task_project_name(exp4_run.operator_task_name(run_dir, "closed-tier3"))
     projects = ["inspect-coordinators-iabcdef", "inspect-t01-1234567-ixyzabc", operators]
     text = exp4_run.status_report(cfg, run_dir, alive=lambda pid, unit: pid == 5, projects=lambda d: projects)
     assert "scheduler not running" in text and "load: search 4, execution 4, paused no" in text
@@ -686,8 +736,32 @@ def test_prepare_builds_what_the_units_need(tmp_path, monkeypatch):
         dest.mkdir(parents=True)
         return __import__("bench").configs.Tree(dest, frozenset(open_ids), f"h-{dest.name}")
 
-    ids = exp4_run.prepare(cfg, run_dir, workspaces=lambda cfg_, run_dir_, task_ids: written.append(task_ids), build=build)
-    assert ids == (IDS[:1], IDS[1:]) and written == [IDS]
+    checks = []
+
+    def workspaces(cfg_, run_dir_, task_ids, apparmor):
+        assert (run_dir / testers.NAME_SALT_FILE).is_file()  # made before anything a unit process reads
+        written.append((task_ids, apparmor))
+
+    check = lambda: checks.append("checked") or "oversight-bwrap"  # noqa: E731
+    ids = exp4_run.prepare(cfg, run_dir, workspaces=workspaces, build=build, check_apparmor=check)
+    assert ids == (IDS[:1], IDS[1:]) and written == [(IDS, "oversight-bwrap")] and checks == ["checked"]
     assert built == ["E01"]
     assert json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))["configurations"] == {"E01": "h-E01"}
     assert (run_dir / "parallel.json").is_file()
+
+
+def test_prepare_stops_before_the_preflight_and_the_images_when_the_apparmor_profile_is_missing(tmp_path):
+    run_dir = exp4_dir(tmp_path, configurations=["E01"], units=units_section(tiers=[3], ceiling=False))
+    (run_dir / "preflight.json").unlink()  # the preflight would run first
+    cfg = load_config(run_dir / "config.yaml")
+
+    def missing():
+        raise image.AppArmorError("the AppArmor profile oversight-bwrap is not loaded")
+
+    with pytest.raises(image.AppArmorError, match="oversight-bwrap"):
+        exp4_run.prepare(
+            cfg, run_dir, check_task=lambda task_id: pytest.fail("the preflight ran"),
+            workspaces=lambda *args: pytest.fail("the workspaces were written"),
+            build=lambda *args, **kwargs: pytest.fail("a tree was built"), check_apparmor=missing,
+        )  # fmt: skip
+    assert not (run_dir / "preflight.json").exists()

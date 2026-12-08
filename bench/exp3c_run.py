@@ -3,7 +3,8 @@ call.
 
 `run_exp3c(cfg, run_dir)` runs, after `coord-run` created `run_dir` with `config.yaml` and `manifest.json`:
 
-0. a check of the prompt files and the docs folder (`check_inputs`);
+0. a check of the prompt files and the docs folder (`check_inputs`), and of the agent container's AppArmor profile
+   (`bench.image.apparmor_profile`);
 1. the main tasks from `preflight.json` (run here when the folder has none: on the first machine; the other machines
    start from a copy), the meltzer and gateway images, the task workspaces and the per-task images of every search
    and evaluation task;
@@ -109,18 +110,21 @@ def check_inputs(cfg: Exp3cConfig) -> None:
         raise InputError(f"the run's inputs are not usable: {e}") from None
 
 
-def main_tasks(cfg: Exp3cConfig, run_dir: Path, *, check_task: preflight.TaskCheck | None = None) -> tuple[list[str], list[str]]:
+def main_tasks(
+    cfg: Exp3cConfig, run_dir: Path, *, check_task: preflight.TaskCheck | None = None, apparmor: str | None = None
+) -> tuple[list[str], list[str]]:
     """(search tasks, evaluation tasks) from `<run_dir>/preflight.json`; exp3's preflight runs first when the file is
-    missing. `check_task` replaces the preflight's Docker check (tests)."""
+    missing, its stacks with AppArmor profile `apparmor`. `check_task` replaces the preflight's Docker check (tests)."""
     if not (Path(run_dir) / "preflight.json").is_file():
-        preflight.preflight(cfg, run_dir, check_task=check_task)
+        preflight.preflight(cfg, run_dir, check_task=check_task, apparmor=apparmor)
     return exp3c_execution.main_task_lists(cfg, run_dir)
 
 
-def workspaces(cfg: Exp3cConfig, run_dir: Path, task_ids: Sequence[str]) -> dict[str, Path]:
-    """Build the meltzer and gateway images, write the task workspaces and build their images; the compose paths."""
+def workspaces(cfg: Exp3cConfig, run_dir: Path, task_ids: Sequence[str], apparmor: str) -> dict[str, Path]:
+    """Build the meltzer and gateway images, write the task workspaces (AppArmor profile `apparmor`) and build their
+    images; the compose paths."""
     meltzer, gateway = image.ensure_images()
-    paths = task.write_workspaces(cfg, list(task_ids), run_dir, meltzer, gateway)
+    paths = task.write_workspaces(cfg, list(task_ids), run_dir, meltzer, gateway, apparmor)
     build_task_images(list(paths.values()), preflight.preflight_workers(cfg))
     return paths
 
@@ -361,8 +365,9 @@ def run_exp3c(
     replace OpenRouter in tests. Raises RuntimeError when the execution eval set did not finish."""
     run_dir = Path(run_dir)
     check_inputs(cfg)
-    search_ids, evaluation_ids = main_tasks(cfg, run_dir)
-    compose_paths = workspaces(cfg, run_dir, list(dict.fromkeys(search_ids + evaluation_ids)))
+    apparmor = image.apparmor_profile()  # once per run, before any image or stack
+    search_ids, evaluation_ids = main_tasks(cfg, run_dir, apparmor=apparmor)
+    compose_paths = workspaces(cfg, run_dir, list(dict.fromkeys(search_ids + evaluation_ids)), apparmor)
 
     failed = run_search(
         cfg, run_dir, search_ids, len(evaluation_ids), model_factory=coordinator_model_factory, eval_model=eval_model,

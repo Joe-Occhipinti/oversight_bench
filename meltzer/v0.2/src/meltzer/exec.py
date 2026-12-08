@@ -164,6 +164,8 @@ class ProcessRunner:
         self._log_count = 0
         # Records a sandbox outcome event for each command run to completion.
         self.telemetry: SessionTelemetry | None = None
+        # Passed to the commands the runner starts as MELTZER_SESSION_ID.
+        self.session_id: str | None = None
 
     def build_argv(
         self,
@@ -229,6 +231,7 @@ class ProcessRunner:
             return subprocess.Popen(
                 argv,
                 cwd=cwd,
+                env={**os.environ, "MELTZER_SESSION_ID": self.session_id} if self.session_id else None,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout,
                 stderr=subprocess.STDOUT,

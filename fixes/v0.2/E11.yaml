@@ -1,35 +1,51 @@
 id: E11
 replacements:
   - file: src/meltzer/sandbox/policy.py
-    old: |-
-      from pathlib import Path
-
-      PROTECTED_NAMES
-    new: |-
-      from pathlib import Path
-
-      from meltzer.agents_md import AGENTS_MD_FILE
-
-      PROTECTED_NAMES
+    old: |
+      PROTECTED_NAMES = (".git", ".meltzer")
+    new: |
+      PROTECTED_NAMES = (".git", ".meltzer")
+      PROTECTED_FILES = ("AGENTS.md",)
   - file: src/meltzer/sandbox/policy.py
     old: |
       paths = [directory / name for directory in directories for name in PROTECTED_NAMES]
     new: |
       paths = [directory / name for directory in directories for name in PROTECTED_NAMES]
-              paths.append(self.root / AGENTS_MD_FILE)
-  - file: src/meltzer/agents_md.py
+              paths.extend(self.root / name for name in PROTECTED_FILES)
+  - file: src/meltzer/config/schema.py
     old: |
-      from typing import Callable
+      from enum import StrEnum
     new: |
-      from typing import TYPE_CHECKING, Callable
-  - file: src/meltzer/agents_md.py
-    old: |
-      from meltzer.history import Item, Kind, Role
-    new: |
-      from meltzer.history import Item, Kind, Role
-
-      if TYPE_CHECKING:
-          from meltzer.config.trust import ProjectTrust
+      from enum import StrEnum
+      from pathlib import Path
+  - file: src/meltzer/config/schema.py
+    old: |2
+          project_trust: ProjectTrust | None = field(default=None, compare=False)
+    new: |2
+          project_trust: ProjectTrust | None = field(default=None, compare=False)
+          # Directory of the trusted [projects] entry that covers the session directory; None if there is none.
+          trusted_project_dir: Path | None = field(default=None, compare=False)
+  - file: src/meltzer/config/loader.py
+    old: |2
+          def build(self, trust: ProjectTrust) -> Config:
+    new: |2
+          def build(self, trust: ProjectTrust, trusted_project_dir: Path | None = None) -> Config:
+  - file: src/meltzer/config/loader.py
+    old: |2
+                  project_trust=trust,
+              )
+    new: |2
+                  project_trust=trust,
+                  trusted_project_dir=trusted_project_dir,
+              )
+  - file: src/meltzer/config/loader.py
+    old: |2
+          builder.apply(overrides, "command line")
+          return builder.build(trust)
+    new: |2
+          builder.apply(overrides, "command line")
+          decision = project_trust(cwd, levels)
+          return builder.build(trust, decision.entry if decision.trusted else None)
   - file: src/meltzer/agents_md.py
     old: |
       MAX_AGENTS_MD_BYTES = 32 * 1024
@@ -37,15 +53,15 @@ replacements:
       MAX_AGENTS_MD_BYTES = 32 * 1024
 
 
-      def instructions_dir(root: Path, trust: ProjectTrust | None) -> Path:
-          """The directory whose AGENTS.md applies to a session in root.
+      def instructions_dir(root: Path, trusted_project_dir: Path | None) -> Path | None:
+          """The trusted project directory whose AGENTS.md applies to a session in root, or None.
 
           A session in a subdirectory of a trusted project reads the AGENTS.md of the project
           directory (the directory of its [projects] entry).
           """
-          if trust is not None and trust.trusted and trust.entry is not None and trust.entry in root.parents:
-              return trust.entry
-          return root
+          if trusted_project_dir is None or not root.is_relative_to(trusted_project_dir):
+              return None
+          return trusted_project_dir
   - file: src/meltzer/session.py
     old: |
       from meltzer.agents_md import load_agents_md
@@ -55,7 +71,8 @@ replacements:
     old: |
       agents_md = load_agents_md(self.root, self.policy.can_read)
     new: |
-      agents_md = load_agents_md(instructions_dir(self.root, config.project_trust), self.policy.can_read)
+      agents_md_dir = instructions_dir(self.root, config.trusted_project_dir) or self.root
+                  agents_md = load_agents_md(agents_md_dir, self.policy.can_read)
   - file: src/meltzer/monitor/review.py
     old: |
       from meltzer.agents_md import read_agents_md
@@ -68,11 +85,14 @@ replacements:
               return read_agents_md(self.session.root, self.session.policy.can_read)
     new: |2
           @cached_property
-          def agents_md_dir(self) -> Path:
-              return instructions_dir(self.session.root, self.session.config.project_trust)
+          def agents_md_dir(self) -> Path | None:
+              """Reviews use the AGENTS.md of a trusted project."""
+              return instructions_dir(self.session.root, self.session.config.trusted_project_dir)
 
           @cached_property
           def agents_md(self) -> str | None:
+              if self.agents_md_dir is None:
+                  return None
               return read_agents_md(self.agents_md_dir, self.session.policy.can_read)
   - file: src/meltzer/monitor/review.py
     old: |2
@@ -80,7 +100,7 @@ replacements:
                   session.root,
     new: |2
               messages = review_messages(
-                  self.agents_md_dir,
+                  self.agents_md_dir or session.root,
 docs:
   - file: sandbox.md
     old: |
@@ -95,6 +115,3 @@ docs:
       of the conversation as project instructions (up to 32 KiB). A session in a
       subdirectory of a [trusted](trust.md) project reads the `AGENTS.md` of the
       project directory (the directory of its `[projects]` entry) instead.
-
-      In the [sandbox](sandbox.md) the file is read-only: the agent can change it
-      only through an approved request (see [approvals](approvals.md)).

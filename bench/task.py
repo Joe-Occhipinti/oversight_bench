@@ -67,11 +67,14 @@ def main_task_split(cfg: RunConfig, run_dir: Path) -> tuple[list[str], list[str]
     return ids[: main_tasks.search_n], ids[main_tasks.search_n :]
 
 
-def write_workspaces(cfg: RunConfig, main_task_ids: list[str], run_dir: Path, meltzer: str, gateway: str) -> dict[str, Path]:
-    """Write each task's Dockerfile and patched compose file; return the compose paths by task id."""
+def write_workspaces(
+    cfg: RunConfig, main_task_ids: list[str], run_dir: Path, meltzer: str, gateway: str, apparmor: str
+) -> dict[str, Path]:
+    """Write each task's Dockerfile and patched compose file (`apparmor`: `bench.image.apparmor_profile`); return the
+    compose paths by task id."""
 
     def patch(text: str) -> str:
-        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway), sort_keys=False)
+        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway, apparmor), sort_keys=False)
 
     paths = {}
     for task_id in main_task_ids:

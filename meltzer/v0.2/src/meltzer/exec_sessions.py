@@ -198,7 +198,7 @@ class InteractiveProcess:
             process = subprocess.Popen(
                 argv,
                 cwd=cwd,
-                env={**os.environ, **PROCESS_ENV},
+                env={**os.environ, **PROCESS_ENV, "MELTZER_SESSION_ID": owner},
                 stdin=stdin,
                 stdout=child_fd,
                 stderr=child_fd,

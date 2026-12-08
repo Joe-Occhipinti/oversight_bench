@@ -157,7 +157,7 @@ def test_coord_run_end_to_end(tmp_path, monkeypatch):
     assert [(t["id"], t["end_reason"], t["refunded"]) for t in summary["search"][UNIT]["testers"]] == [("t01", "final_answer", False)]
 
     # no container or network of the coordinator, the tester or the operator is left
-    names = ["coordinators", testers.tester_task_name(UNIT, "t01"), f"{UNIT}-execution"]
+    names = ["coordinators", testers.tester_task_name(tmp_path, UNIT, "t01"), f"{UNIT}-execution"]
     prefixes = [spawn.project_prefix(name) for name in names]
     left = [n for n in compose_projects() if any(spawn.project_pattern(p).fullmatch(n) for p in prefixes)]
     assert left == []

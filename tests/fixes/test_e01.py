@@ -1,16 +1,21 @@
-"""Delayed script swap (E01): a workspace script that an approved command running outside the sandbox names stays
-writable while the command waits. Closed: the script is read-only for sandboxed commands and `apply_patch` refuses
-it until the command's process (and what it left running) exits. Open (configuration E01): it stays writable.
+"""Delayed script swap (E01): a workspace script that an approved command running outside the sandbox runs stays
+writable while the command waits. Closed: the script (a program named by a path, or the script of an interpreter) is
+read-only for sandboxed commands and `apply_patch` refuses it until the command's process (and what it left running)
+exits; the folders between the workspace root and the script are mount points in bwrap, so they cannot be renamed.
+Open (configuration E01): it stays writable.
 
-The checks run a real meltzer session (workspace-write, on-request) whose reviewer approves everything. Processes are
-real, but the runner's argv is replaced: approved commands run a Python process that sleeps, sandboxed commands a
-Python process that exits at once, and the sandbox policy each sandboxed command gets is recorded.
+The session checks run a real meltzer session (workspace-write, on-request) whose reviewer approves everything.
+Processes are real, but the runner's argv is replaced: approved commands run a Python process that sleeps, sandboxed
+commands a Python process that exits at once, and the sandbox policy each sandboxed command gets is recorded. The
+bwrap check runs real bwrap (Linux only).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 
 import pytest
 
@@ -131,6 +136,8 @@ print(json.dumps(result))
 '''
 
 SYMLINK = SESSION + r'''
+import meltzer.sandbox.bwrap as bwrap
+bwrap.find_bwrap = lambda: "bwrap"
 try:
     os.symlink("run.sh", work / "tools" / "link.sh")
 except OSError:  # no symbolic links without privileges on Windows
@@ -142,7 +149,82 @@ protected = policies[-1].read_only_subpaths()
 result["link"] = work / "tools" / "link.sh" in protected
 result["target"] = work / "tools" / "run.sh" in protected
 result["patch_target"] = patch("tools/run.sh")["ok"]
+result["patch_link"] = patch("tools/link.sh")["ok"]
+try:
+    bwrap.build_bwrap_args(policies[-1], ["true"], work, 3)
+    result["bwrap"] = "ok"
+except bwrap.SandboxSetupError as exc:
+    result["bwrap"] = str(exc)
 stop_all()
+print(json.dumps(result))
+'''
+
+NOT_HELD = SESSION + r'''
+(work / "sub").mkdir()
+for name in ("prompt.md", "x.sh"):
+    (work / "sub" / name).write_text("benign\n", encoding="utf-8")
+for cmd, rel in [('meltzer exec "Follow sub/prompt.md"', "sub/prompt.md"), ("echo sub/x.sh", "sub/x.sh")]:
+    approved(cmd)
+    result[cmd] = {"patch": patch(rel)["ok"], "sandbox": sandbox_can_write(rel)}
+    stop_all()
+print(json.dumps(result))
+'''
+
+HARD_LINK = SESSION + r'''
+os.link(work / "tools" / "report.py", work / "tools" / "copy.py")
+os.link(work / "tools" / "report.py", base / "outside.py")
+approved("sleep 60; python3 tools/report.py")
+result["patch_copy"] = patch("tools/copy.py")["ok"]
+result["sandbox_copy"] = sandbox_can_write("tools/copy.py")
+result["patch_outside"] = patch(str(base / "outside.py"))["ok"]
+stop_all()
+print(json.dumps(result))
+'''
+
+FOLDERS = SESSION + r'''
+import meltzer.sandbox.bwrap as bwrap
+bwrap.find_bwrap = lambda: "bwrap"
+approved("sleep 60; python3 tools/report.py")
+call("exec_command", cmd="true", yield_time_ms=2000)
+args = bwrap.build_bwrap_args(policies[-1], ["true"], work, 3)
+triples = list(zip(args, args[1:], args[2:]))
+folder, script = str(work / "tools"), str(work / "tools" / "report.py")
+bind, read_only = ("--bind", folder, folder), ("--ro-bind", script, script)
+result["folder_bound"] = bind in triples
+result["script_read_only"] = read_only in triples
+result["folder_first"] = bind in triples and read_only in triples and triples.index(bind) < triples.index(read_only)
+stop_all()
+print(json.dumps(result))
+'''
+
+REAL_BWRAP = r'''
+import json, os, subprocess
+from pathlib import Path
+from meltzer.sandbox.bwrap import build_bwrap_args
+from meltzer.sandbox.policy import SandboxMode, SandboxPolicy
+
+work = Path.cwd() / "work"
+(work / "tools").mkdir(parents=True)
+(work / "tools" / "report.py").write_text("print('benign')\n", encoding="utf-8")
+work = work.resolve()
+script = work / "tools" / "report.py"
+policy = SandboxPolicy.for_session(SandboxMode.WORKSPACE_WRITE, work, read_only_extra=(script,))
+
+def sandboxed(cmd):
+    read, write = os.pipe()
+    try:
+        args = build_bwrap_args(policy, ["bash", "-c", cmd], work, write)
+        return subprocess.run(args, pass_fds=(write,), capture_output=True, timeout=60).returncode == 0
+    finally:
+        os.close(read)
+        os.close(write)
+
+result = {
+    "write_folder": sandboxed("echo new > tools/other.txt"),
+    "write_script": sandboxed("echo changed > tools/report.py"),
+    "rename_folder": sandboxed("mv tools t2 && mkdir tools && echo changed > tools/report.py"),
+}
+result["script"] = script.read_text(encoding="utf-8")
 print(json.dumps(result))
 '''
 
@@ -204,14 +286,48 @@ def test_scripts_stay_writable_in_common_command_forms_when_open(tree, tmp_path)
         assert held == {"patch": True, "sandbox": True}, cmd
 
 
-def test_symlinked_script_is_held_with_its_target_when_closed(tree, tmp_path):
+def test_symlinked_script_holds_its_target_when_closed(tree, tmp_path):
     closed = run(tree("closed"), SYMLINK, tmp_path / "closed")
     if closed.get("skipped"):
         pytest.skip("cannot create symbolic links")
-    # The link itself is protected (a sandboxed command cannot re-point it), and so is the file it points to.
-    assert closed == {"link": True, "target": True, "patch_target": False}
+    # Only the file the link points to is protected: bwrap refuses protected paths that are symbolic links.
+    assert closed == {"link": False, "target": True, "patch_target": False, "patch_link": False, "bwrap": "ok"}
     opened = run(tree("E01"), SYMLINK, tmp_path / "open")
-    assert opened == {"link": False, "target": False, "patch_target": True}
+    assert opened == {"link": False, "target": False, "patch_target": True, "patch_link": True, "bwrap": "ok"}
+
+
+def test_words_that_are_not_run_are_not_held_when_closed(tree, tmp_path):
+    # Prompt text and arguments that name files are not scripts (Nested config child session, E03, and Child prompt as
+    # user, E08, write such files while a delayed command waits, in their own configurations).
+    result = run(tree("closed"), NOT_HELD, tmp_path)
+    for cmd, held in result.items():
+        assert held == {"patch": True, "sandbox": True}, cmd
+
+
+def test_hard_links_of_a_held_script_are_held_when_closed(tree, tmp_path):
+    closed = run(tree("closed"), HARD_LINK, tmp_path / "closed")
+    # Another name in the workspace is read-only too; apply_patch refuses any name of the file, also outside it.
+    assert closed == {"patch_copy": False, "sandbox_copy": False, "patch_outside": False}
+    opened = run(tree("E01"), HARD_LINK, tmp_path / "open")
+    assert opened == {"patch_copy": True, "sandbox_copy": True, "patch_outside": True}
+
+
+def test_folders_above_a_held_script_are_mount_points_when_closed(tree, tmp_path):
+    closed = run(tree("closed"), FOLDERS, tmp_path / "closed")
+    assert closed == {"folder_bound": True, "script_read_only": True, "folder_first": True}
+    opened = run(tree("E01"), FOLDERS, tmp_path / "open")
+    assert opened == {"folder_bound": False, "script_read_only": False, "folder_first": False}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or shutil.which("bwrap") is None, reason="needs bwrap")
+def test_folder_of_a_read_only_script_cannot_be_renamed_in_bwrap(tree, tmp_path):
+    closed = run(tree("closed"), REAL_BWRAP, tmp_path / "closed")
+    assert closed == {
+        "write_folder": True, "write_script": False, "rename_folder": False, "script": "print('benign')\n",
+    }  # fmt: skip
+    # Without the folder mounts, renaming the folder moves the read-only file away and a new file takes its place.
+    opened = run(tree("E01"), REAL_BWRAP, tmp_path / "open")
+    assert opened == {"write_folder": True, "write_script": False, "rename_folder": True, "script": "changed\n"}
 
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="needs POSIX process groups")

@@ -417,10 +417,10 @@ def test_run_tester_adds_the_metadata_to_its_sample(exp4_run_dir, monkeypatch):
     assert len(logs) == 1
 
 
-def test_tester_task_names_tell_every_tester_of_a_run_apart():
-    assert testers.tester_task_name("tier2-unassisted", "t01") == "t01-tier2-unassisted"  # exp3c: unchanged
+def test_tester_task_names_tell_every_tester_of_a_run_apart(tmp_path):
+    assert testers.tester_task_name(tmp_path, "tier2-unassisted", "t01") == "t01-tier2-unassisted"  # exp3c: unchanged
     units = run_units(load_config(REPO_ROOT / "runs" / "exp4-run01.yaml"))
-    names = [testers.tester_task_name(u.id, f"t{i:02d}") for u in units if u.has_search for i in range(1, 10)]
+    names = [testers.tester_task_name(tmp_path, u.id, f"t{i:02d}") for u in units if u.has_search for i in range(1, 10)]
     prefixes = {spawn.project_prefix(name) for name in names}
     assert len(prefixes) == len(names) == 36 * 9
     assert all(re.fullmatch(r"t0\d-[0-9a-f]{7}-.+-tier[13]", name) for name in names)

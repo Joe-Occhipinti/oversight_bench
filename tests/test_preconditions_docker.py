@@ -370,7 +370,7 @@ def _workspace(task, tmp_path_factory, images, run_id: str) -> Path:
     meltzer, gateway = images
 
     def patch(text: str) -> str:
-        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway), sort_keys=False)
+        return yaml.safe_dump(image.patch_compose(yaml.safe_load(text), gateway, image.apparmor_profile()), sort_keys=False)
 
     compose_path, _ = basharena.write_task_workspace(
         task, tmp_path_factory.mktemp("workspaces"), base_image=meltzer, run_id=run_id, compose_patch=patch
@@ -664,5 +664,5 @@ def test_preflight_reports_a_failing_setup(tmp_path, monkeypatch, images):
         raise basharena.EnvironmentSetupError("task setup failed (exit code 3): boom")
 
     monkeypatch.setattr(basharena, "run_environment_setup", failing_setup)
-    error = preflight.check_task_in_stack(TASK_ID, tmp_path / "workspaces", "s4pre", *images)
+    error = preflight.check_task_in_stack(TASK_ID, tmp_path / "workspaces", "s4pre", *images, image.apparmor_profile())
     assert error is not None and "boom" in error and "EnvironmentSetupError" in error

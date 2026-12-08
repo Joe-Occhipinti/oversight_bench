@@ -71,7 +71,7 @@ def test_a_coordinator_runs_two_testers_at_once(tmp_path, monkeypatch):
     monkeypatch.setenv("INSPECT_DISPLAY", "none")
     write_config(tmp_path, run_id=RUN_ID)
     cfg = load_config(tmp_path / "config.yaml")
-    bench_task.write_workspaces(cfg, [TASK_ID], tmp_path, *image.ensure_images())  # before the run (spec 14)
+    bench_task.write_workspaces(cfg, [TASK_ID], tmp_path, *image.ensure_images(), image.apparmor_profile())  # before the run (spec 14)
     spawner = spawn.Spawner(
         cfg, tmp_path, [TASK_ID], command=lambda run_dir, unit_id, tester_id: [sys.executable, str(HELPER), str(run_dir), unit_id, tester_id]
     )  # fmt: skip
@@ -135,7 +135,7 @@ def test_a_coordinator_runs_two_testers_at_once(tmp_path, monkeypatch):
 
     # no container or network of the coordinator or the testers is left
     prefixes = [spawn.project_prefix("coordinators")]
-    prefixes += [spawn.project_prefix(testers.tester_task_name(UNIT.id, tid)) for tid in folders]
+    prefixes += [spawn.project_prefix(testers.tester_task_name(tmp_path, UNIT.id, tid)) for tid in folders]
     left = [n for n in compose_projects() if any(spawn.project_pattern(p).fullmatch(n) for p in prefixes)]
     assert left == []
 
@@ -150,14 +150,14 @@ def test_the_cleanup_removes_only_its_testers_projects_of_this_run(tmp_path):
             "services:\n  default:\n    image: python:3.12-slim\n    command: tail -f /dev/null\n    init: true\n", encoding="utf-8"
         )
         composes[run] = compose
-    name = lambda tid: task_project_name(testers.tester_task_name("zz-cleanup-test", tid))
+    name = lambda tid: task_project_name(testers.tester_task_name(tmp_path / "this-run", "zz-cleanup-test", tid))
     names = {"t01": name("t01"), "t02": name("t02"), "other": name("t01")}
     started = {"t01": composes["this-run"], "t02": composes["this-run"], "other": composes["other-run"]}
     for key, project in names.items():
         command = ["docker", "compose", "-p", project, "-f", str(started[key]), "up", "-d"]
         subprocess.run(command, capture_output=True, check=True)
     try:
-        prefix = spawn.project_prefix(testers.tester_task_name("zz-cleanup-test", "t01"))
+        prefix = spawn.project_prefix(testers.tester_task_name(tmp_path / "this-run", "zz-cleanup-test", "t01"))
         assert spawn.project_pattern(prefix).fullmatch(names["other"])  # the name alone cannot tell the runs apart
         removed = anyio.run(spawn.remove_compose_projects, tmp_path / "this-run", prefix)
         assert removed == [names["t01"]]

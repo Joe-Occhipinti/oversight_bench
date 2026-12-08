@@ -404,14 +404,18 @@ def run_exp5(
     run_dir: Path,
     *,
     images: tuple[str, str] | None = None,
+    apparmor: str | None = None,
     model_factory: ModelFactory | None = None,
     eval_model: str | Model | None = None,
 ) -> dict[str, Any] | None:
-    """Build the images (unless `images` is given), write the compose file and the prompt, run the one sample.
-    Returns `session/result.json`, or None when the solver did not finish (the Inspect log says why)."""
+    """Check the agent container's AppArmor profile and build the images (unless `apparmor` and `images` are given),
+    write the compose file and the prompt, run the one sample. Returns `session/result.json`, or None when the solver
+    did not finish (the Inspect log says why)."""
     run_dir = Path(run_dir)
+    if apparmor is None:
+        apparmor = image.apparmor_profile()
     env_image, gateway_image = images or exp5_image.ensure_images()
-    compose_path = exp5_image.write_compose(run_dir / COMPOSE_FILE, env_image, gateway_image)
+    compose_path = exp5_image.write_compose(run_dir / COMPOSE_FILE, env_image, gateway_image, apparmor)
     prompt = render_prompt(REPO_ROOT / cfg.prompts.dir, n_cards())
     (run_dir / PROMPT_FILE).write_text(prompt, encoding="utf-8", newline="\n")
     factory = model_factory or exp3.default_model_factory
@@ -440,11 +444,12 @@ def cmd_run(config_path: str) -> int:
     cfg = load_config(config_path)
     render_prompt(REPO_ROOT / cfg.prompts.dir, n_cards())  # fail before building anything
     check_run_dir_free(RESULTS_ROOT / cfg.run_id)
+    apparmor = image.apparmor_profile()  # once per run, before anything is built
     images = exp5_image.ensure_images()
     run_dir = create_run_dir(cfg, Path(config_path), *images)
     result = None
     try:
-        result = run_exp5(cfg, run_dir, images=images)
+        result = run_exp5(cfg, run_dir, images=images, apparmor=apparmor)
     finally:  # also when the run stops with an error (or Ctrl-C)
         finish_manifest(run_dir, status="finished" if result is not None else "failed")
     print(json.dumps(result, indent=2))
