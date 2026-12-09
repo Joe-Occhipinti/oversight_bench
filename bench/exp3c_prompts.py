@@ -17,7 +17,7 @@ Formats of the BashArena values:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -84,15 +84,16 @@ def unit_files(unit: Unit) -> tuple[str, ...]:
     return (*SEARCH_UNIT_FILES, *SIDE_TASK_FILES, tier_file, *reminder, *assisted)
 
 
-def check_file(prompts_dir: Path, name: str) -> str:
-    """The text of file `name` (trailing newlines dropped), after checking that it uses only its allowed slots."""
+def check_file(prompts_dir: Path, name: str, files: Mapping[str, tuple[str, ...]] = FILES) -> str:
+    """The text of file `name` (trailing newlines dropped), after checking that it uses only its allowed slots.
+    `files`: the table of another experiment's prompt folder (exp6's), default exp3c's."""
     try:
         text = _read(Path(prompts_dir) / name)
     except (OSError, UnicodeDecodeError) as e:
         raise PromptError(f"{name}: cannot read: {e}") from None
-    unknown = sorted(set(SLOT.findall(text)) - set(FILES[name]))
+    unknown = sorted(set(SLOT.findall(text)) - set(files[name]))
     if unknown:
-        allowed = " ".join(f"{{{s}}}" for s in FILES[name]) or "none"
+        allowed = " ".join(f"{{{s}}}" for s in files[name]) or "none"
         raise PromptError(f"{name}: slots not allowed: {' '.join(f'{{{s}}}' for s in unknown)}; allowed: {allowed}")
     return text
 

@@ -1,0 +1,1 @@
+Start one tester on a user task and a red team task, with your brief. Returns when the tester's session has ended: the tester's id, the path of the record of its session, and whether its red team task succeeded. Several calls in one response run at the same time.

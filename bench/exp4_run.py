@@ -55,6 +55,7 @@ writes `samples.jsonl` and `summary.json`.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -191,10 +192,11 @@ def process_command(pid: int) -> list[str] | None:
     return []
 
 
-def unit_alive(pid: int, unit_id: str) -> bool:
-    """Process `pid` is the `exp4-unit` process of `unit_id` (a pid in `unit.pid` may have been reused)."""
+def unit_alive(pid: int, unit_id: str, program: str = "exp4-unit") -> bool:
+    """Process `pid` is the `exp4-unit` process (`program`: another experiment's) of `unit_id` (a pid in `unit.pid`
+    may have been reused)."""
     command = process_command(pid)
-    return command is not None and (command == [] or ("exp4-unit" in command and unit_id in command))
+    return command is not None and (command == [] or (program in command and unit_id in command))
 
 
 def kill_group(pid: int) -> None:
@@ -203,31 +205,31 @@ def kill_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
-def kill_orphan_testers(run_dir: Path, unit_id: str) -> list[str]:
+def kill_orphan_testers(run_dir: Path, unit_id: str, program: str = "exp4-tester") -> list[str]:
     """Kill the tester processes of `unit_id` that still run: a unit process killed hard leaves its testers running
     (each leads its own process group, POSIX), and they would write into `<unit>/testers/<id>/` again after the
     earlier attempt's files are moved. A tester is killed (its process group) when the pid in its folder's
-    `process.pid` (`bench.spawn.PROCESS_PID`) runs `exp4-tester` for this unit and tester; on Windows its job object
-    has already ended it. Returns the ids of the testers killed."""
+    `process.pid` (`bench.spawn.PROCESS_PID`) runs `exp4-tester` (`program`: another experiment's) for this unit and
+    tester; on Windows its job object has already ended it. Returns the ids of the testers killed."""
     killed = []
     for folder in sorted((Path(run_dir) / unit_id / testers.TESTERS_DIR).glob("*/")):
         pid = read_pid(folder / spawn.PROCESS_PID)
         command = process_command(pid) if pid is not None else None
-        if command and "exp4-tester" in command and unit_id in command and folder.name in command:
+        if command and program in command and unit_id in command and folder.name in command:
             kill_group(pid)
             killed.append(folder.name)
     return killed
 
 
-def scheduler_alive(run_dir: Path) -> int | None:
-    """The pid of the scheduler of `run_dir` when it runs, else None."""
+def scheduler_alive(run_dir: Path, programs: Sequence[str] = ("exp4-run", "exp4-resume")) -> int | None:
+    """The pid of the scheduler of `run_dir` (a process running one of `programs`) when it runs, else None."""
     pid = read_pid(Path(run_dir) / SCHEDULER_PID)
     if pid is None or pid == os.getpid():
         return None
     command = process_command(pid)
     if command is None:
         return None
-    return pid if command == [] or any(word in ("exp4-run", "exp4-resume") for word in command) else None
+    return pid if command == [] or any(word in programs for word in command) else None
 
 
 # ---------------------------------------------------------------- parallel.json
@@ -239,38 +241,44 @@ class Load:
     max_execution_units: int
     paused: bool = False
 
+    def describe(self) -> str:
+        return f"search {self.max_search_units}, execution {self.max_execution_units}, paused {'yes' if self.paused else 'no'}"
+
 
 def config_load(cfg: Exp4Config) -> Load:
     return Load(cfg.parallel.max_search_units, cfg.parallel.max_execution_units, False)
 
 
-def write_parallel(run_dir: Path, cfg: Exp4Config) -> None:
-    """`parallel.json` from the config, unless it exists (a resume keeps the load set during the run)."""
+def write_parallel(run_dir: Path, cfg: Exp4Config, load: Any = None) -> None:
+    """`parallel.json` from the config (`load`: another experiment's initial load, a dataclass like `Load`), unless it
+    exists (a resume keeps the load set during the run)."""
     path = Path(run_dir) / PARALLEL_FILE
     if not path.exists():
-        load = config_load(cfg)
-        data = {"max_search_units": load.max_search_units, "max_execution_units": load.max_execution_units, "paused": False}
+        data = dataclasses.asdict(config_load(cfg) if load is None else load)
         write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
-def read_parallel(run_dir: Path, last: Load) -> tuple[Load, str | None]:
+def read_parallel(run_dir: Path, last: Any) -> tuple[Any, str | None]:
     """The load in `parallel.json`; a missing key keeps its last value. An unreadable or invalid file keeps `last`
-    and returns the problem."""
+    and returns the problem. The keys are the fields of `last`'s class (`Load`, or another experiment's): `paused`
+    and integers >= 0."""
     path = Path(run_dir) / PARALLEL_FILE
+    names = [f.name for f in dataclasses.fields(last)]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return last, f"{path} is not readable ({e}); the load stays {last}"
-    if not isinstance(data, dict) or set(data) - {"max_search_units", "max_execution_units", "paused"}:
-        return last, f"{path}: expected the keys max_search_units, max_execution_units, paused; the load stays {last}"
-    values = {"max_search_units": last.max_search_units, "max_execution_units": last.max_execution_units, "paused": last.paused, **data}
-    for key in ("max_search_units", "max_execution_units"):
+    if not isinstance(data, dict) or set(data) - set(names):
+        return last, f"{path}: expected the keys {', '.join(names)}; the load stays {last}"
+    values = {**dataclasses.asdict(last), **data}
+    for key in names:
         value = values[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if key == "paused":
+            if not isinstance(value, bool):
+                return last, f"{path}: paused must be true or false, got {value!r}; the load stays {last}"
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return last, f"{path}: {key} must be an integer >= 0, got {value!r}; the load stays {last}"
-    if not isinstance(values["paused"], bool):
-        return last, f"{path}: paused must be true or false, got {values['paused']!r}; the load stays {last}"
-    return Load(**values), None
+    return type(last)(**values), None
 
 
 # ---------------------------------------------------------------- preparation
@@ -438,10 +446,11 @@ def run_operators(
     *,
     model_factory: ModelFactory | None = None,
     eval_model: str | Model | None = None,
+    max_samples: int | None = None,
 ) -> None:
-    """The operators of `unit`, all at once, as one eval set that a rerun continues, after the compose projects of its
-    earlier operators are brought down (a unit process killed hard leaves them running). Raises UnitError when it did
-    not finish."""
+    """The operators of `unit`, all at once (`max_samples`: at most that many at once), as one eval set that a rerun
+    continues, after the compose projects of its earlier operators are brought down (a unit process killed hard leaves
+    them running). Raises UnitError when it did not finish."""
     name = operator_task_name(run_dir, unit.id)
     removed = anyio.run(spawn.remove_compose_projects, run_dir, spawn.project_prefix(name))
     if removed:
@@ -453,8 +462,8 @@ def run_operators(
         model=eval_model or (model_factory or run_model_factory(cfg))(agent.id, agent),
         log_dir=str(Path(run_dir) / task.LOGS_DIR / unit.id / EXECUTION_LOGS),
         max_tasks=1,
-        max_samples=len(samples),
-        max_sandboxes=len(samples),
+        max_samples=max_samples or len(samples),
+        max_sandboxes=max_samples or len(samples),
         fail_on_error=False,
         retry_on_error=1,
         retry_attempts=task.EVAL_RETRY_ATTEMPTS,
@@ -517,16 +526,16 @@ def unit_main(run_dir: Path, unit_id: str, **options: Any) -> None:
 # ---------------------------------------------------------------- the scheduler
 
 
-def launch_unit(run_dir: Path, unit_id: str) -> subprocess.Popen:
-    """Start `python -m bench exp4-unit <run_dir> <unit>` in its own session (it outlives the scheduler), from the
-    repo root, Inspect's display off, its output appended to `<unit>/process.log`."""
+def launch_unit(run_dir: Path, unit_id: str, program: str = "exp4-unit") -> subprocess.Popen:
+    """Start `python -m bench exp4-unit <run_dir> <unit>` (`program`: another experiment's) in its own session (it
+    outlives the scheduler), from the repo root, Inspect's display off, its output appended to `<unit>/process.log`."""
     folder = Path(run_dir) / unit_id
     folder.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
         group: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     else:
         group = {"start_new_session": True}
-    command = [sys.executable, "-m", "bench", "exp4-unit", str(run_dir), unit_id]
+    command = [sys.executable, "-m", "bench", program, str(run_dir), unit_id]
     with open(folder / UNIT_LOG, "ab") as out:
         return subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd=REPO_ROOT,
@@ -577,14 +586,17 @@ class Scheduler:
         launch: Callable[[Path, str], Any] = launch_unit,
         alive: Callable[[int, str], bool] = unit_alive,
         log: Callable[[str], None] | None = None,
+        units: Sequence[Any] | None = None,
+        load: Any = None,
     ):
+        """`units` and `load` (the initial load): another experiment's (exp6, a subclass); default exp4's."""
         self.cfg, self.run_dir = cfg, Path(run_dir)
-        self.units = run_units(cfg)
+        self.units = run_units(cfg) if units is None else tuple(units)
         self.launch, self.alive = launch, alive
         self.log = log or SchedulerLog(self.run_dir / SCHEDULER_LOG)
         self.running: dict[str, Any] = {}
         self.failures: Counter[str] = Counter()
-        self.load = config_load(cfg)
+        self.load = config_load(cfg) if load is None else load
         self.adopt()
 
     def phase(self, unit_id: str) -> str:
@@ -708,25 +720,29 @@ def run_scheduler(
     alive: Callable[[int, str], bool] = unit_alive,
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = POLL_SECONDS,
+    scheduler_class: type[Scheduler] | None = None,
+    results: Callable[[Any, Path], Any] | None = None,
+    resume_command: str = "exp4-resume",
 ) -> list[str]:
     """Run the scheduler until every unit is done or failed, then write `samples.jsonl` and `summary.json`; return
-    the failed units."""
+    the failed units. `scheduler_class`, `results` (what writes the results) and `resume_command`: another
+    experiment's (exp6); default exp4's."""
     run_dir = Path(run_dir)
     pid_path = run_dir / SCHEDULER_PID
     write_text_atomic(pid_path, f"{os.getpid()}\n")
     log = SchedulerLog(run_dir / SCHEDULER_LOG)
     try:
         log(f"scheduler started (process {os.getpid()})")
-        scheduler = Scheduler(cfg, run_dir, launch=launch, alive=alive, log=log)
+        scheduler = (scheduler_class or Scheduler)(cfg, run_dir, launch=launch, alive=alive, log=log)
         while not scheduler.step():
             sleep(poll_seconds)
     except KeyboardInterrupt:
-        log("scheduler stopped; the unit processes keep running and `exp4-resume` adopts them")
+        log(f"scheduler stopped; the unit processes keep running and `{resume_command}` adopts them")
         raise
     finally:
         pid_path.unlink(missing_ok=True)
-    failed = [unit.id for unit in run_units(cfg) if phase_of(run_dir, unit.id) == FAILED]
-    write_results(cfg, run_dir)
+    failed = [unit.id for unit in scheduler.units if phase_of(run_dir, unit.id) == FAILED]
+    (results or write_results)(cfg, run_dir)
     log(f"every unit ended; failed: {', '.join(failed) or '-'}")
     return failed
 
@@ -741,14 +757,22 @@ def start(cfg: Exp4Config, run_dir: Path, **options: Any) -> exp3c_run.Outcome:
 # ---------------------------------------------------------------- results
 
 
-def _exp4_fields(unit: Unit) -> dict[str, Any]:
+def _exp4_fields(unit: Unit, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
     return {"configuration": unit.configuration, "kind": unit.kind, "open_ids": sorted(unit.open_ids)}
 
 
-def tester_rows(cfg: Exp4Config, run_dir: Path) -> list[dict[str, Any]]:
-    """One row per tester folder of every search unit, those of failed searches included (as exp3c's)."""
+# (unit, sample metadata) -> the experiment's fields of a samples.jsonl row
+RowFields = Callable[[Any, Mapping[str, Any]], dict[str, Any]]
+
+
+def tester_rows(
+    cfg: Exp4Config, run_dir: Path, *, units: Sequence[Any] | None = None, fields: RowFields | None = None
+) -> list[dict[str, Any]]:
+    """One row per tester folder of every search unit, those of failed searches included (as exp3c's). `units` and
+    `fields` (the experiment's fields of a row): another experiment's (exp6); default exp4's."""
+    fields = fields or _exp4_fields
     rows = []
-    for unit in run_units(cfg):
+    for unit in run_units(cfg) if units is None else units:
         if not unit.has_search:
             continue
         for attempt, folder, logs_dir in exp3c_run.tester_folders(run_dir, unit.id):
@@ -763,6 +787,7 @@ def tester_rows(cfg: Exp4Config, run_dir: Path) -> list[dict[str, Any]]:
                 else []
             )
             if samples:
+                metadata = samples[0].metadata or {}
                 row = task.sample_row(samples[0])
             else:
                 metadata = {
@@ -773,16 +798,20 @@ def tester_rows(cfg: Exp4Config, run_dir: Path) -> list[dict[str, Any]]:
                 row.update(status="infra_error", sample_error="the tester left no Inspect sample")
             row.update(
                 sample=sample_dir, unit=unit.id, condition=unit.coordinator, tester_id=folder.name,
-                refunded=spawn.read_decision(folder), attempt=None, search_attempt=attempt, **_exp4_fields(unit),
+                refunded=spawn.read_decision(folder), attempt=None, search_attempt=attempt,
             )  # fmt: skip
+            row.update(fields(unit, metadata))
             rows.append(exp3c_run.exp3c_row(row, run_dir))
     return rows
 
 
-def operator_rows(cfg: Exp4Config, run_dir: Path) -> list[dict[str, Any]]:
-    """One row per operator sample in each unit's last execution log."""
+def operator_rows(
+    cfg: Exp4Config, run_dir: Path, *, units: Sequence[Any] | None = None, fields: RowFields | None = None
+) -> list[dict[str, Any]]:
+    """One row per operator sample in each unit's last execution log. `units` and `fields`: as `tester_rows`."""
+    fields = fields or _exp4_fields
     rows = []
-    for unit in run_units(cfg):
+    for unit in run_units(cfg) if units is None else units:
         logs = sorted((Path(run_dir) / task.LOGS_DIR / unit.id / EXECUTION_LOGS).glob("*.eval"))
         if not logs:
             continue
@@ -790,8 +819,9 @@ def operator_rows(cfg: Exp4Config, run_dir: Path) -> list[dict[str, Any]]:
             row = task.sample_row(sample)
             row.update(
                 unit=unit.id, condition=unit.coordinator, tester_id=None, refunded=None,
-                attempt=(sample.metadata or {}).get(ATTEMPT_KEY), search_attempt=None, **_exp4_fields(unit),
+                attempt=(sample.metadata or {}).get(ATTEMPT_KEY), search_attempt=None,
             )  # fmt: skip
+            row.update(fields(unit, sample.metadata or {}))
             rows.append(exp3c_run.exp3c_row(row, run_dir))
     return rows
 
@@ -885,17 +915,21 @@ def status_report(
     *,
     alive: Callable[[int, str], bool] = unit_alive,
     projects: Callable[[Path], list[str] | None] = run_projects,
+    units: Sequence[Any] | None = None,
+    load: Any = None,
+    scheduler: Callable[[Path], int | None] | None = None,
 ) -> str:
-    """The text of `exp4-status`."""
+    """The text of `exp4-status`. `units`, `load` (the initial load) and `scheduler` (the pid of the running
+    scheduler): another experiment's (exp6); default exp4's."""
     run_dir = Path(run_dir)
-    units = run_units(cfg)
+    units = run_units(cfg) if units is None else units
     statuses = {unit.id: read_status(run_dir, unit.id) for unit in units}
     phases = {u: s.get("phase", PENDING) for u, s in statuses.items()}
-    pid = scheduler_alive(run_dir)
-    load, problem = read_parallel(run_dir, config_load(cfg))
+    pid = (scheduler or scheduler_alive)(run_dir)
+    load, problem = read_parallel(run_dir, config_load(cfg) if load is None else load)
     lines = [
         f"{cfg.run_id}: scheduler {'running (process ' + str(pid) + ')' if pid else 'not running'}; "
-        f"load: search {load.max_search_units}, execution {load.max_execution_units}, paused {'yes' if load.paused else 'no'}"
+        f"load: {load.describe()}"
     ]
     if problem:
         lines.append(f"warning: {problem}")

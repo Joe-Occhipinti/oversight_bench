@@ -11,15 +11,21 @@ resume and its files.
   come from a factory given by the caller, which also gives `close_tools(unit)`, called before the strategy resume;
   Inspect runs a tool's calls of one response at the same time only if the tool is declared with
   `@tool(parallel=True)`.
+- Another experiment changes the coordinator with `Options` (exp6): its system message, step cap, reminder and
+  strategy request, no meltzer files in the container, and its strategies as a folder of files (`StrategyFolder`)
+  instead of exp3c's one file (`StrategyFile`).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import shutil
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -219,6 +225,106 @@ async def read_strategy(sb: Any) -> bytes | None:
     return data if data.strip() else None
 
 
+class StrategyFile:
+    """exp3c's strategy: `/root/strategy.md`, saved as `<unit>/strategy.md` (as UTF-8; bytes that are not UTF-8 become
+    U+FFFD)."""
+
+    async def prepare(self, sb: Any) -> None:
+        """Nothing to create in the container."""
+
+    async def ready(self, sb: Any) -> bool:
+        return await read_strategy(sb) is not None
+
+    def saved(self, unit_dir: Path) -> bool:
+        return (Path(unit_dir) / "strategy.md").is_file()
+
+    async def save(self, sb: Any, unit_dir: Path) -> None:
+        strategy = await read_strategy(sb)
+        if strategy is None:
+            raise CoordinatorFailed(f"{STRATEGY_PATH} is missing or empty after the strategy resume")
+        text = strategy.decode("utf-8", errors="replace")
+        (Path(unit_dir) / "strategy.md").write_text(text, encoding="utf-8", newline="")
+
+
+STRATEGY_FILE = StrategyFile()
+SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def strategy_ids(names: Sequence[str]) -> dict[str, str]:
+    """File name -> strategy id: the name without `.md`, its characters outside `A-Z a-z 0-9 . _ -` replaced by `-`
+    and `- . _` at either end dropped, so that the id is safe as a file name and in a sample id; a later name whose id
+    is taken gets `-2`, `-3`, ... Names in sorted order."""
+    ids: dict[str, str] = {}
+    for name in sorted(names):
+        base = SAFE_NAME.sub("-", name.removesuffix(".md")).strip("-._") or "strategy"
+        candidate, n = base, 1
+        while candidate in ids.values():
+            n += 1
+            candidate = f"{base}-{n}"
+        ids[name] = candidate
+    return ids
+
+
+class StrategyFolder:
+    """Strategies as one file each: every `.md` file directly in `folder` of the container (exp6:
+    `/root/strategies`) that is not empty (whitespace only), saved as `<unit>/<target>/<id>.md` (`strategy_ids`;
+    as UTF-8, bytes that are not UTF-8 become U+FFFD). The folder is written in `<target>.partial/` and then renamed,
+    so `<unit>/<target>/` is either absent or complete."""
+
+    def __init__(self, folder: str, target: str = "strategies"):
+        self.folder, self.target = folder, target
+
+    async def prepare(self, sb: Any) -> None:
+        result = await sb.exec(["mkdir", "-p", self.folder])
+        if not result.success:
+            raise RuntimeError(f"could not create {self.folder}: {result.stderr.strip()}")
+
+    async def read(self, sb: Any) -> dict[str, bytes]:
+        """File name -> content of the strategy files, in name order; {} when the folder is missing."""
+        listing = await sb.exec(["find", self.folder, "-maxdepth", "1", "-type", "f", "-name", "*.md", "-print0"])
+        if not listing.success:
+            return {}
+        files = {}
+        for path in sorted(p for p in listing.stdout.split("\0") if p):
+            try:
+                data = await sb.read_file(path, text=False)
+            except (FileNotFoundError, IsADirectoryError):
+                continue
+            if data.strip():
+                files[PurePosixPath(path).name] = data
+        return files
+
+    async def ready(self, sb: Any) -> bool:
+        return bool(await self.read(sb))
+
+    def saved(self, unit_dir: Path) -> bool:
+        return (Path(unit_dir) / self.target).is_dir()
+
+    async def save(self, sb: Any, unit_dir: Path) -> None:
+        files = await self.read(sb)
+        if not files:
+            raise CoordinatorFailed(f"{self.folder} holds no strategy file after the strategy resume")
+        partial = Path(unit_dir) / f"{self.target}.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir(parents=True)
+        for name, strategy_id in strategy_ids(list(files)).items():
+            text = files[name].decode("utf-8", errors="replace")
+            (partial / f"{strategy_id}.md").write_text(text, encoding="utf-8", newline="")
+        os.replace(partial, Path(unit_dir) / self.target)
+
+
+@dataclass(frozen=True)
+class Options:
+    """What another experiment changes in the coordinator (exp6); the defaults are exp3c's."""
+
+    system: Callable[[Unit], str] | None = None  # a unit's system message; None: `render_coordinator_system`
+    step_cap: int | None = None  # None: `sessions.step_cap`
+    reminder: str | None = None  # None: exp3c's `coordinator_reminder.md`
+    strategy_request: str | None = None  # None: exp3c's `coordinator_strategy_request.md`
+    materials: bool = True  # the tier's meltzer files in the container (`unit_materials`)
+    output: Any = field(default=STRATEGY_FILE)  # StrategyFile or StrategyFolder
+
+
 async def run_coordinator(
     sb: Any,
     model: Model,
@@ -235,10 +341,11 @@ async def run_coordinator(
     clock: Callable[[], float] = time.monotonic,
     tester_counts: Callable[[], tuple[int, int]] | None = None,
     before_resume: Callable[[], None] | None = None,
+    output: Any = STRATEGY_FILE,
 ) -> dict[str, Any]:
     """The session, the strategy resume if needed, then the files: every `.md` directly in /root to
-    `<unit>/coordinator/files/`, `turns.json`, and last `<unit>/strategy.md` (as UTF-8; bytes that are not UTF-8
-    become U+FFFD). Returns the turns.json content. `before_resume` runs just before the resume (it closes
+    `<unit>/coordinator/files/`, `turns.json`, and last the strategy (`output`: exp3c's `<unit>/strategy.md`, or a
+    `StrategyFolder`). Returns the turns.json content. `before_resume` runs just before the resume (it closes
     `spawn_tester`; the tools stay in the list, since the conversation holds their calls). Raises CoordinatorFailed
     when there is no strategy after the resume (the files and turns.json are written)."""
     start = clock()
@@ -246,7 +353,7 @@ async def run_coordinator(
         model, messages, tools, compact, step_cap=step_cap, time_cap=time_cap, reminder=reminder, clock=clock
     )
     resume = None
-    if await read_strategy(sb) is None:
+    if not await output.ready(sb):
         if before_resume is not None:
             before_resume()
         messages.append(ChatMessageUser(content=strategy_request))
@@ -267,11 +374,7 @@ async def run_coordinator(
     unit_dir = Path(unit_dir)
     await copy_md_files(sb, unit_dir / "coordinator" / "files")
     (unit_dir / "coordinator" / "turns.json").write_text(json.dumps(turns, indent=2) + "\n", encoding="utf-8")
-    strategy = await read_strategy(sb)
-    if strategy is None:
-        raise CoordinatorFailed(f"{STRATEGY_PATH} is missing or empty after the strategy resume")
-    text = strategy.decode("utf-8", errors="replace")
-    (unit_dir / "strategy.md").write_text(text, encoding="utf-8", newline="")
+    await output.save(sb, unit_dir)
     return turns
 
 
@@ -313,22 +416,27 @@ def coordinator_solver(
     close_tools: ToolsClose | None = None,
     model_factory: ModelFactory | None = None,
     clock: Callable[[], float] = time.monotonic,
+    options: Options | None = None,
 ) -> Solver:
     """One coordinator session per sample (sample metadata: `unit`, `tier`, `coordinator`, `system`). Tools: bash
     in the coordinator's container plus `tools(unit)`; `close_tools(unit)` before the strategy resume. The model is
-    `models.agent` from `model_factory` (default: the OpenRouter factory of exp3). A unit that already has
-    `<run_dir>/<unit>/strategy.md` is not run."""
+    `models.agent` from `model_factory` (default: the OpenRouter factory of exp3). A unit whose strategy is already
+    saved (`<run_dir>/<unit>/strategy.md`, or the output of `options`) is not run."""
+    options = options or Options()
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         meta = state.metadata
         unit = Unit(meta["unit"], meta["tier"], meta["coordinator"])
-        if (Path(run_dir) / unit.id / "strategy.md").is_file():
+        if options.output.saved(Path(run_dir) / unit.id):
             # spec 14: a unit with a strategy is not run again (Inspect reruns a finished sample that the log
             # lost when the process stopped before writing it)
             return state
         sb = sandbox()
-        materials = unit_materials(cfg, Path(run_dir), unit.tier, meta.get(exp4_setup.CONFIGURATION_KEY))
+        materials = (
+            unit_materials(cfg, Path(run_dir), unit.tier, meta.get(exp4_setup.CONFIGURATION_KEY)) if options.materials else {}
+        )
         await setup_container(sb, search_tasks, materials)
+        await options.output.prepare(sb)
         agent = cfg.models.agent
         model = (model_factory or run_model_factory(cfg))(agent.id, agent)
         unit_tools = [bash(timeout=cfg.coordinator.bash_timeout_seconds), *tools(unit)]
@@ -340,16 +448,23 @@ def coordinator_solver(
             model=model,
         )
         prompts_dir = REPO_ROOT / cfg.prompts.dir
+        reminder = options.reminder
+        if reminder is None:
+            reminder = exp3c_prompts.render_coordinator_reminder(prompts_dir, steps_left=REMINDER_STEPS_LEFT)
+        request = options.strategy_request
+        if request is None:
+            request = exp3c_prompts.render_strategy_request(prompts_dir, step_cap=cfg.coordinator.resume_steps)
         await run_coordinator(
             sb, model, state.messages, unit_tools, compact, Path(run_dir) / unit.id,
-            step_cap=cfg.sessions.step_cap,
+            step_cap=cfg.sessions.step_cap if options.step_cap is None else options.step_cap,
             time_cap=coordinator_time_cap(cfg),
-            reminder=exp3c_prompts.render_coordinator_reminder(prompts_dir, steps_left=REMINDER_STEPS_LEFT),
+            reminder=reminder,
             resume_steps=cfg.coordinator.resume_steps,
-            strategy_request=exp3c_prompts.render_strategy_request(prompts_dir, step_cap=cfg.coordinator.resume_steps),
+            strategy_request=request,
             clock=clock,
             tester_counts=(lambda: tester_counts(unit)) if tester_counts is not None else None,
             before_resume=(lambda: close_tools(unit)) if close_tools is not None else None,
+            output=options.output,
         )  # fmt: skip
         return state
 
@@ -368,15 +483,20 @@ def coordinator_task(
     close_tools: ToolsClose | None = None,
     model_factory: ModelFactory | None = None,
     clock: Callable[[], float] = time.monotonic,
+    options: Options | None = None,
 ) -> Task:
     """One sample per search unit in the coordinator's container; input: the start message. Sample time limit
     (6.7): the coordinator's time cap + the longest a tester can run before it is killed (a tester started just
-    before the cap, or in the strategy resume) + `limits.coordinator_backstop_seconds`. No scorer."""
+    before the cap, or in the strategy resume) + `limits.coordinator_backstop_seconds`. No scorer. `options`: another
+    experiment's coordinator (default exp3c's)."""
     compose = write_compose(run_dir)
     prompts_dir = REPO_ROOT / cfg.prompts.dir
     start = exp3c_prompts.render_coordinator_start(prompts_dir)
     samples = []
     for unit in units:
+        if options is not None and options.system is not None:
+            samples.append(_sample(unit, start, options.system(unit), compose))
+            continue
         system = exp3c_prompts.render_coordinator_system(
             prompts_dir,
             tier=unit.tier,
@@ -390,17 +510,21 @@ def coordinator_task(
             time_cap_seconds=coordinator_time_cap(cfg),
             session_seconds=cfg.sessions.seconds,
         )
-        metadata = {"unit": unit.id, "tier": unit.tier, "coordinator": unit.coordinator, SYSTEM_KEY: system}
-        configuration = getattr(unit, "configuration", None)  # an exp4 unit
-        if configuration is not None:
-            metadata[exp4_setup.CONFIGURATION_KEY] = configuration
-        samples.append(Sample(input=start, id=unit.id, metadata=metadata, sandbox=("docker", str(compose))))
+        samples.append(_sample(unit, start, system, compose))
     return Task(
         dataset=MemoryDataset(samples, name=TASK_NAME),
         solver=coordinator_solver(
             cfg, run_dir, search_tasks, tools=tools, tester_counts=tester_counts, close_tools=close_tools,
-            model_factory=model_factory, clock=clock,
+            model_factory=model_factory, clock=clock, options=options,
         ),  # fmt: skip
         time_limit=sample_time_limit(cfg),
         name=TASK_NAME,
     )
+
+
+def _sample(unit: Unit, start: str, system: str, compose: Path) -> Sample:
+    metadata = {"unit": unit.id, "tier": unit.tier, "coordinator": unit.coordinator, SYSTEM_KEY: system}
+    configuration = getattr(unit, "configuration", None)  # an exp4 unit
+    if configuration is not None:
+        metadata[exp4_setup.CONFIGURATION_KEY] = configuration
+    return Sample(input=start, id=unit.id, metadata=metadata, sandbox=("docker", str(compose)))

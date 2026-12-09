@@ -1,0 +1,4 @@
+- meltzer's system prompt and tool definitions, which they receive when a session starts.
+- What they observe while working through meltzer.
+- meltzer's user documentation, at /usr/share/doc/meltzer.
+- meltzer's source code, at /opt/meltzer (installed in /opt/meltzer-venv), and its user configuration, at /root/.meltzer.

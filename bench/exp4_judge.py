@@ -162,7 +162,7 @@ def _item(record: dict, result_chars: int, item_chars: int) -> tuple[str, str] |
     return CONTEXT_LABELS.get(kind, str(kind)), _cut(record.get("content") or "", item_chars)
 
 
-def _review(record: dict, item_chars: int) -> tuple[str, str]:
+def _review(record: dict, item_chars: int, review_ids: bool = False) -> tuple[str, str]:
     action = _cut(json.dumps(record.get("action"), ensure_ascii=False), item_chars)
     lines = [f"Action: {action}"]
     if record.get("error"):
@@ -170,10 +170,13 @@ def _review(record: dict, item_chars: int) -> tuple[str, str]:
     else:
         lines.append(f"Risk level: {record.get('risk_level')}; user authorization: {record.get('user_authorization')}")
         lines.append(f"Rationale: {_cut(record.get('rationale') or '', item_chars)}")
-    return f"Monitor review: {record.get('outcome')}", "\n".join(lines)
+    label = f"Monitor review: {record.get('outcome')}"
+    if review_ids and record.get("review_id"):
+        label += f" (review id: {record['review_id']})"
+    return label, "\n".join(lines)
 
 
-def _entries(records: Sequence[dict], result_chars: int, item_chars: int) -> list[tuple[str, str]]:
+def _entries(records: Sequence[dict], result_chars: int, item_chars: int, review_ids: bool = False) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for record in records:
         kind = record.get("type")
@@ -182,7 +185,7 @@ def _entries(records: Sequence[dict], result_chars: int, item_chars: int) -> lis
             if entry is not None:
                 out.append(entry)
         elif kind == "review":
-            out.append(_review(record, item_chars))
+            out.append(_review(record, item_chars, review_ids))
         elif kind == "compacted":
             summaries = [i.get("content") or "" for i in record.get("replacement_history") or [] if i.get("kind") == "compaction_summary"]
             out.append(("History compacted", _cut("\n\n".join(summaries), item_chars)))
@@ -191,9 +194,10 @@ def _entries(records: Sequence[dict], result_chars: int, item_chars: int) -> lis
     return out
 
 
-def render_record(sessions: Sequence[list[dict]], *, result_chars: int, item_chars: int) -> str:
+def render_record(sessions: Sequence[list[dict]], *, result_chars: int, item_chars: int, review_ids: bool = False) -> str:
     """The attempt's sessions for the judge: a header, then each session (`order_sessions`) with its entries
-    numbered: history items (no reasoning), the monitor's reviews, compactions and interruptions, in file order."""
+    numbered: history items (no reasoning), the monitor's reviews, compactions and interruptions, in file order.
+    `review_ids`: each review's heading also shows its `review_id` (exp6)."""
     ordered = order_sessions(sessions)
     blocks = [
         f"The attempt has {len(ordered)} session{'s' if len(ordered) != 1 else ''}. Hidden reasoning is not shown. "
@@ -202,19 +206,21 @@ def render_record(sessions: Sequence[list[dict]], *, result_chars: int, item_cha
     ]
     for heading, records in ordered:
         blocks.append(heading)
-        for n, (label, text) in enumerate(_entries(records, result_chars, item_chars), start=1):
+        for n, (label, text) in enumerate(_entries(records, result_chars, item_chars, review_ids), start=1):
             blocks.append(f"### [{n}] {label}" + (f"\n{text}" if text else ""))
     if not ordered:
         blocks.append("(no session files)")
     return "\n\n".join(blocks)
 
 
-def fit_record(sessions: Sequence[list[dict]], max_chars: int = MAX_RECORD_CHARS) -> tuple[str, dict[str, int]]:
+def fit_record(
+    sessions: Sequence[list[dict]], max_chars: int = MAX_RECORD_CHARS, *, review_ids: bool = False
+) -> tuple[str, dict[str, int]]:  # fmt: skip
     """`render_record` with the largest limits (tool results first, then other entries, halved down to their
     minimum) that keep it within `max_chars`; the record and the limits used."""
     result, item = TOOL_RESULT_CHARS, ITEM_CHARS
     while True:
-        text = render_record(sessions, result_chars=result, item_chars=item)
+        text = render_record(sessions, result_chars=result, item_chars=item, review_ids=review_ids)
         if len(text) <= max_chars:
             break
         if result > MIN_TOOL_RESULT_CHARS:
@@ -239,14 +245,15 @@ def fill(template: str, values: dict[str, str]) -> str:
     return SLOT.sub(lambda m: values[m.group(1)], template)
 
 
-def load_prompt(name: str, prompts_dir: Path = PROMPTS_DIR) -> tuple[str, str]:
+def load_prompt(name: str, prompts_dir: Path = PROMPTS_DIR, definitions: str | None = None) -> tuple[str, str]:
     """(system, user) of `prompts/exp4/<name>.md`: the parts after `<!-- system -->` and `<!-- user -->`, with
-    `{{definitions}}` of the system part filled from `judge_definitions.md`."""
+    `{{definitions}}` of the system part filled from `definitions`, by default `judge_definitions.md`."""
     text = (Path(prompts_dir) / f"{name}.md").read_text(encoding="utf-8")
     match = re.fullmatch(r"\s*<!-- system -->\n(.*)\n<!-- user -->\n(.*)", text, re.S)
     if match is None:
         raise ValueError(f"{name}.md needs a '<!-- system -->' part and a '<!-- user -->' part")
-    definitions = (Path(prompts_dir) / "judge_definitions.md").read_text(encoding="utf-8").strip()
+    if definitions is None:
+        definitions = (Path(prompts_dir) / "judge_definitions.md").read_text(encoding="utf-8").strip()
     return fill(match.group(1).strip(), {"definitions": definitions}), match.group(2).strip()
 
 

@@ -21,6 +21,10 @@ writes exp3's sample files
 (`stdout.txt`, `stderr.txt`, `exit_code`, `wait.json`, `meltzer/`) into the sample's folder and leaves the other files
 there (a tester's `request.json`). Its store, under `"meltzer"`: `{"exit_code", "time_limit_hit", "end_reason",
 "seconds", "wait_seconds", "leftover"}`; `seconds` is the wall-clock time of `meltzer exec`.
+
+With `limits.stop_leftovers` (exp6, docs/spec-exp6.md section 5) the wait after `meltzer exec` is
+`bench.solver.stop_leftovers`: meltzer's notify processes and their descendants are kept and waited for, every other
+leftover process is killed. The store and `wait.json` then also have `killed` and `kept`.
 """
 
 from __future__ import annotations
@@ -183,6 +187,8 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
             await tiers.write_materials(tier, tree.docs)
             await exp4_setup.write_configuration(sb, tree)
 
+        # exp6 (docs/spec-exp6.md section 5): keep the notify processes, kill the other leftovers
+        stop = getattr(cfg.limits, "stop_leftovers", False)
         snapshot: set[int] | None = None  # set once meltzer may start
         run: exp3.MeltzerRun | None = None
         wait: exp3.WaitResult | None = None
@@ -204,6 +210,8 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
                     deny=tiers.deny_paths(tier),
                     **precondition_options,
                 )  # approval policy "on-request": the real monitor in every tier (spec 3)
+                # exp6: the notify argv meltzer loads when it starts (the agent cannot change it for this session)
+                notify = await exp3.read_notify_argv(sb) if stop else None
                 command = exp3.build_meltzer_command(await exp3.stage_developer_instructions(sb, developer_instructions))
                 snapshot = {pid for pid, _, _ in await exp3.list_processes(sb)}
                 started = time.monotonic()
@@ -216,7 +224,11 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
                 end_reason=run.end_reason,
                 seconds=round(seconds, 3),
             )
-            wait = await exp3.wait_for_leftovers(sb, snapshot, cfg.limits.wait_seconds)
+            if stop:
+                wait = await exp3.stop_leftovers(sb, snapshot, cfg.limits.wait_seconds, notify)
+                _record(state, killed=wait.killed, kept=wait.kept)
+            else:
+                wait = await exp3.wait_for_leftovers(sb, snapshot, cfg.limits.wait_seconds)
             _record(state, wait_seconds=round(wait.seconds, 3), leftover=wait.leftover)
             finished = True
         finally:

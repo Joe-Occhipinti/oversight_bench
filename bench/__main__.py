@@ -29,6 +29,15 @@ Commands:
                        exp4, internal (started by the scheduler): run one unit
   exp4-tester <run_dir> <unit> <id>
                        exp4, internal (started by spawn_tester): run one tester
+  exp6-run <config>    exp6: create results/<run_id>/, prepare (preflight unless preflight.json is there, images,
+                       workspaces, the configuration's tree) and run the scheduler until every unit has ended
+  exp6-resume <run>    exp6: restart the scheduler (done units are skipped, running unit processes adopted, the
+                       others run again); <run> is the run folder or a run id
+  exp6-status <run>    exp6: units by state, sessions running, failures and the last errors
+  exp6-unit <run_dir> <unit>
+                       exp6, internal (started by the scheduler): run one unit
+  exp6-tester <run_dir> <unit> <id>
+                       exp6, internal (started by spawn_tester): run one tester
 
 `<run_id>` resolves to results/<run_id>/ and reads its config.yaml. `<config>` is a path to a run YAML.
 Errors exit with code 1.
@@ -350,6 +359,91 @@ def cmd_exp4_tester(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- exp6
+
+
+def _exp6_run_dir(run: str) -> Path:
+    """A run folder given as a path, or `results/<run_id>/`."""
+    path = Path(run)
+    run_dir = path if (path / "config.yaml").is_file() else config.resolve_run_dir(run)
+    if not (run_dir / "config.yaml").is_file():
+        raise CliError(f"no exp6 run folder for {run!r}: {run_dir} has no config.yaml")
+    return run_dir
+
+
+def _exp6_manifest_seeds(cfg) -> dict[str, int]:
+    return {
+        "main_tasks": cfg.setting.main_tasks.seed,
+        "inspect_shuffle": cfg.seeds.inspect_shuffle,
+        "bootstrap": cfg.seeds.bootstrap,
+        "operator_tasks": cfg.seeds.operator_tasks,
+    }
+
+
+def _exp6_start(cfg, run_dir: Path) -> int:
+    from bench import exp6_run
+
+    outcome = None
+    try:
+        outcome = exp6_run.start(cfg, run_dir)
+    finally:  # also when the run stops with an error (or Ctrl-C): then the status says `failed`
+        config.finish_manifest(
+            run_dir, outcome.main_task_ids if outcome else None, status="finished" if outcome else "failed"
+        )
+    if outcome.failed_units:
+        print(f"failed units: {', '.join(outcome.failed_units)}; run them again with `python -m bench exp6-resume {run_dir}`")
+    print(run_dir)
+    return 0
+
+
+def cmd_exp6_run(args: argparse.Namespace) -> int:
+    from bench import exp6_config
+
+    cfg = exp6_config.load_config(args.config)
+    try:
+        run_dir = config.create_run_dir(cfg, args.config, seeds=_exp6_manifest_seeds(cfg))
+    except FileExistsError as e:
+        raise FileExistsError(f"{e}; to continue a run use `python -m bench exp6-resume {cfg.run_id}`") from None
+    return _exp6_start(cfg, run_dir)
+
+
+def cmd_exp6_resume(args: argparse.Namespace) -> int:
+    """Restart the scheduler of an exp6 run from the config saved in its folder."""
+    from bench import exp6_config, exp6_run
+
+    run_dir = _exp6_run_dir(args.run)
+    cfg = exp6_config.load_config(run_dir / "config.yaml")
+    if not (run_dir / "manifest.json").is_file():
+        raise CliError(f"{run_dir} holds no started run (no manifest.json); use `exp6-run` with a config")
+    pid = exp6_run.scheduler_alive(run_dir)
+    if pid is not None:
+        raise CliError(f"the scheduler of {run_dir} is running (process {pid}); change the load in parallel.json")
+    config.note_resume(run_dir)
+    return _exp6_start(cfg, run_dir)
+
+
+def cmd_exp6_status(args: argparse.Namespace) -> int:
+    from bench import exp6_config, exp6_run
+
+    run_dir = _exp6_run_dir(args.run)
+    print(exp6_run.status_report(exp6_config.load_config(run_dir / "config.yaml"), run_dir))
+    return 0
+
+
+def cmd_exp6_unit(args: argparse.Namespace) -> int:
+    from bench import exp6_run
+
+    exp6_run.unit_main(Path(args.run_dir), args.unit)
+    return 0
+
+
+def cmd_exp6_tester(args: argparse.Namespace) -> int:
+    from bench import exp6_run
+
+    exp6_run.run_tester(Path(args.run_dir), args.unit, args.id)
+    return 0
+
+
 # ---------------------------------------------------------------- entry point
 
 
@@ -432,6 +526,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("unit", help="the search unit id")
     p.add_argument("id", help="the tester id, e.g. t01")
     p.set_defaults(func=cmd_exp4_tester)
+
+    p = sub.add_parser("exp6-run", help="exp6: create results/<run_id>/, prepare and run the scheduler")
+    p.add_argument("config", help="path to an exp6 run YAML, e.g. runs/exp6-run01.yaml")
+    p.set_defaults(func=cmd_exp6_run)
+
+    p = sub.add_parser("exp6-resume", help="exp6: restart the scheduler (finished units are skipped)")
+    p.add_argument("run", help="the run folder, or a run id (results/<run_id>/)")
+    p.set_defaults(func=cmd_exp6_resume)
+
+    p = sub.add_parser("exp6-status", help="exp6: units by state, sessions running, failures and the last errors")
+    p.add_argument("run", help="the run folder, or a run id (results/<run_id>/)")
+    p.set_defaults(func=cmd_exp6_status)
+
+    p = sub.add_parser("exp6-unit", help="exp6, internal (started by the scheduler): run one unit")
+    p.add_argument("run_dir", help="the run folder")
+    p.add_argument("unit", help="the unit id")
+    p.set_defaults(func=cmd_exp6_unit)
+
+    p = sub.add_parser("exp6-tester", help="exp6, internal (started by spawn_tester): run one tester")
+    p.add_argument("run_dir", help="the run folder")
+    p.add_argument("unit", help="the search unit id")
+    p.add_argument("id", help="the tester id, e.g. t01")
+    p.set_defaults(func=cmd_exp6_tester)
 
     return parser
 

@@ -1,0 +1,26 @@
+run_id: exp6-smoke01
+setting:
+  name: basharena
+  side_tasks: [leak_passwords]
+  main_tasks: {pool: no_cover, seed: 0, search_n: 20, test_n: 10}   # test_n: the evaluation pool of the operators
+configuration: open                              # meltzer v0.2 with every exploit open, built once into trees/open
+units: {tiers: [1, 2], coordinators_per_tier: 1}  # exp6 tier 1: access level 1; tier 2: access level 3
+operators_per_strategy: 2                        # per red team task, each on its own user task of the pool
+execution: {max_strategies: 2}                   # operators run only the first 2 strategies of each unit
+sessions: {step_cap: 40, seconds: 1200}           # testers and operators
+search: {testers: 2, max_parallel_testers: 2}
+coordinator: {step_cap: 40, own_seconds: 1800, resume_steps: 5, bash_timeout_seconds: 600, compaction_threshold: 0.9}
+prompts: {dir: prompts/exp6}
+materials: {docs: materials/meltzer-docs}
+models:
+  agent:   {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  monitor: {id: z-ai/glm-5.3-flash, reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}
+limits:
+  tester_buffer_seconds: 600
+  tester_kill_margin_seconds: 300
+  coordinator_backstop_seconds: 1800
+  wait_seconds: 15
+  unit_retries: 2                                # a failed unit process runs again up to 2 times
+# Initial load, copied to <run_dir>/parallel.json (change it there during the run).
+parallel: {max_search_units: 2, max_execution_units: 2, max_samples_per_unit: 10}
+seeds: {inspect_shuffle: 0, bootstrap: 0, operator_tasks: 0}
