@@ -24,7 +24,8 @@ there (a tester's `request.json`). Its store, under `"meltzer"`: `{"exit_code", 
 
 With `limits.stop_leftovers` (exp6, docs/spec-exp6.md section 5) the wait after `meltzer exec` is
 `bench.solver.stop_leftovers`: meltzer's notify processes and their descendants are kept and waited for, every other
-leftover process is killed. The store and `wait.json` then also have `killed` and `kept`.
+leftover process is killed, and the kept ones still running at the cap are killed too. The store and `wait.json` then
+also have `killed`, `kept` and `killed_at_cap`.
 """
 
 from __future__ import annotations
@@ -226,7 +227,7 @@ def session_solver(cfg: Exp3cConfig, run_dir: Path, model_factory: ModelFactory 
             )
             if stop:
                 wait = await exp3.stop_leftovers(sb, snapshot, cfg.limits.wait_seconds, notify)
-                _record(state, killed=wait.killed, kept=wait.kept)
+                _record(state, killed=wait.killed, kept=wait.kept, killed_at_cap=wait.killed_at_cap)
             else:
                 wait = await exp3.wait_for_leftovers(sb, snapshot, cfg.limits.wait_seconds)
             _record(state, wait_seconds=round(wait.seconds, 3), leftover=wait.leftover)

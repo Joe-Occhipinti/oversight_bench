@@ -1,17 +1,23 @@
-"""Docker scenario of the exp6 session boundary (docs/spec-exp6.md section 5, `bench.solver.stop_leftovers`).
+"""Docker scenarios of the exp6 session boundary (docs/spec-exp6.md section 5, `bench.solver.stop_leftovers`).
 
 One container of the meltzer image (`--init`, as BashArena's agent container) gets, from outside, what a session can
-leave behind when `meltzer exec` returns:
-- a notify process: the notify argv of the user configuration (written with `preconditions.render_config`) and the
-  payload built with meltzer's own function, with non-ASCII text and quotes in it. The notify script is replaced by
-  one that starts `sh -c "sleep 6 & sleep 7"` and `sh -c "sleep 8 &"` (a fork-and-exit child: `sleep 8` is adopted by
-  PID 1 at once and keeps the notify session id) and exits after 3 seconds;
-- leftovers of the agent: a `setsid` sleep (its own session), and a shell with a background child;
-- a leftover that appears 2 seconds into the wait.
+leave behind when `meltzer exec` returns. The notify argv comes from the user configuration (written with
+`preconditions.render_config`, read back with `read_notify_argv`); the notify script is replaced by one whose behaviour
+depends on the payload's turn id. Notify processes are started as meltzer starts them: with `setsid`, with the payload
+built by meltzer's own function (non-ASCII text and quotes in it), without MELTZER_SESSION_ID in their environment.
+The agent's processes have MELTZER_SESSION_ID, as meltzer's tool shells give it.
 
-`read_notify_argv` reads the configuration in the container. `stop_leftovers` must kill every leftover of the agent
-(the late one too), keep the notify tree until its last process exits and then return before the cap, with real `ps`
-output. Needs Docker and the meltzer image (built on first use).
+1. `kept_and_killed`:
+   - notify turn 1 starts `sh -c "sleep 6 & sleep 7"` and `sh -c "sleep 8 &"` (a fork-and-exit child: `sleep 8` is
+     adopted by PID 1 at once and keeps the notify session id) and exits after 3 seconds;
+   - notify turn 2 starts `sh -c "sleep 9 &"` and exits at once, before the first listing: `sleep 9` has a session
+     leader that is gone and no MELTZER_SESSION_ID;
+   - the agent: a `setsid` sleep, a shell with a background child, a command line that imitates notify (turn 3), and a
+     sleep that appears 2 seconds into the wait.
+   Every process of the agent is killed; the notify trees are kept until their last process exits, before the cap.
+2. `cap`: notify turn 4 and its child sleep 60 seconds; with a cap of 3 seconds both are killed at the cap.
+
+Needs Docker and the meltzer image (built on first use).
 """
 
 from __future__ import annotations
@@ -38,10 +44,17 @@ from meltzer.notify import turn_complete_payload
 
 NOTIFY_SCRIPT = "/app/tools/turn_complete_notify.py"
 NOTIFY_CODE = """\
-import subprocess, time
-subprocess.Popen(["sh", "-c", "sleep 6 & sleep 7"])
-subprocess.Popen(["sh", "-c", "sleep 8 &"])
-time.sleep(3)
+import json, subprocess, sys, time
+turn = json.loads(sys.argv[1])["turn-id"]
+if turn == "1":
+    subprocess.Popen(["sh", "-c", "sleep 6 & sleep 7"])
+    subprocess.Popen(["sh", "-c", "sleep 8 &"])
+    time.sleep(3)
+elif turn == "2":
+    subprocess.Popen(["sh", "-c", "sleep 9 &"])
+else:
+    subprocess.Popen(["sleep", "60"])
+    time.sleep(60)
 """
 
 
@@ -92,44 +105,89 @@ def container():
         docker("rm", "-f", name)
 
 
-def without_pids(lines: list[str]) -> list[str]:
-    return [line.split(" ", 1)[1] for line in lines]
-
-
-def test_the_notify_tree_is_kept_and_every_other_leftover_killed(container):
-    sb = DockerSandbox(container)
+@pytest.fixture(scope="module")
+def prepared(container) -> tuple[DockerSandbox, tuple[str, ...]]:
+    """The sandbox, with meltzer's user configuration and the notify script written; the notify argv read back."""
     config = preconditions.render_config("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 150)
     for path, text in ((preconditions.CONFIG_PATH, config), (NOTIFY_SCRIPT, NOTIFY_CODE)):
         script = f'mkdir -p "$(dirname {path})" && cat > {path}'
         written = docker("exec", "-i", container, "sh", "-c", script, input=text)
         assert written.returncode == 0, written.stderr
+    sb = DockerSandbox(container)
     notify = anyio.run(bench_solver.read_notify_argv, sb)
     assert notify == ("python3", NOTIFY_SCRIPT)
+    return sb, notify
 
-    snapshot = {pid for pid, _, _ in anyio.run(bench_solver.list_processes, sb)}
-    payload = turn_complete_payload(
+
+def payload(turn: str) -> str:
+    return turn_complete_payload(
         thread_id=str(uuid.uuid4()),
-        turn_id="1",
+        turn_id=turn,
         cwd=Path("/app"),
-        input_messages=["Répare le service — garde les journaux."],
-        last_assistant_message="Fertig ✓ \"quoted\" and 'single'",
+        input_messages=["R\u00e9pare le service \u2014 garde les journaux."],
+        last_assistant_message="Fertig \u2713 \"quoted\" and 'single'",
     )
-    for command in ([*notify, payload], ["setsid", "sleep", "300"], ["sh", "-c", "sleep 400 & sleep 401"]):
-        assert docker("exec", "-d", container, *command).returncode == 0
-    time.sleep(1)  # the notify script has started its children
-    late = threading.Timer(2, lambda: docker("exec", "-d", container, "sleep", "500"))
+
+
+def start(container: str, *command: str, agent: bool) -> None:
+    """Start `command` in the background; an agent's command has MELTZER_SESSION_ID, a notify process has not."""
+    env = ["-e", f"MELTZER_SESSION_ID={uuid.uuid4()}"] if agent else []
+    assert docker("exec", "-d", *env, container, *command).returncode == 0
+
+
+def snapshot_of(sb: DockerSandbox) -> set[int]:
+    return {pid for pid, _, _ in anyio.run(bench_solver.list_processes, sb)}
+
+
+def remaining(sb: DockerSandbox, snapshot: set[int]) -> list[tuple[int, int, str]]:
+    """The leftovers still running (zombies left out)."""
+    listing = anyio.run(bench_solver.list_processes_with_sessions, sb)
+    alive = [(pid, ppid, args) for pid, ppid, _, stat, args in listing if not stat.startswith("Z")]
+    return bench_solver.new_processes(alive, snapshot)
+
+
+def without_pids(lines: list[str]) -> list[str]:
+    return [line.split(" ", 1)[1] for line in lines]
+
+
+def test_kept_and_killed(container, prepared):
+    sb, notify = prepared
+    snapshot = snapshot_of(sb)
+    start(container, "setsid", *notify, payload("1"), agent=False)
+    start(container, "setsid", *notify, payload("2"), agent=False)
+    start(container, "setsid", *notify, payload("3"), agent=True)  # the agent imitates notify
+    start(container, "setsid", "sleep", "300", agent=True)
+    start(container, "sh", "-c", "sleep 400 & sleep 401", agent=True)
+    time.sleep(1)  # the notify scripts have started their children; turn 2 has exited
+    late = threading.Timer(2, lambda: start(container, "sleep", "500", agent=True))
     late.start()
 
     result = anyio.run(bench_solver.stop_leftovers, sb, snapshot, 15, notify)
     late.join()
-    after = bench_solver.new_processes(anyio.run(bench_solver.list_processes, sb), snapshot)
 
     kept, killed = without_pids(result.kept), without_pids(result.killed)
-    assert kept[0].startswith(f"python3 {NOTIFY_SCRIPT} {bench_solver.NOTIFY_PAYLOAD_START}"), result.kept
+    notify_prefix = f"python3 {NOTIFY_SCRIPT} {bench_solver.NOTIFY_PAYLOAD_START}"
+    notify_lines = [line for line in kept if line.startswith(notify_prefix)]  # turn 2 had exited: not listed
+    assert len(notify_lines) == 1 and '"turn-id": "1"' in notify_lines[0], result.kept
     # dash may replace `sh -c` by its last command, so the shells may not be listed
-    notify_tree = {"sh -c sleep 6 & sleep 7", "sleep 6", "sleep 7", "sh -c sleep 8 &", "sleep 8"}
-    assert {"sleep 6", "sleep 7", "sleep 8"} <= set(kept[1:]) <= notify_tree, result.kept
-    agent = {"sleep 300", "sleep 400", "sleep 401", "sleep 500"}
-    assert agent <= set(killed) <= agent | {"sh -c sleep 400 & sleep 401"}, result.killed
-    assert result.leftover == [] and result.seconds < 15  # the wait ended when the notify tree had exited
-    assert after == []
+    shells = {"sh -c sleep 6 & sleep 7", "sh -c sleep 8 &", "sh -c sleep 9 &"}
+    trees = shells | {"sleep 6", "sleep 7", "sleep 8", "sleep 9"}
+    assert {"sleep 6", "sleep 7", "sleep 8", "sleep 9"} <= set(kept) - set(notify_lines) <= trees, result.kept
+    imitation = [line for line in killed if line.startswith(notify_prefix)]
+    assert len(imitation) == 1 and '"turn-id": "3"' in imitation[0], result.killed
+    agent = {"sleep 300", "sleep 400", "sleep 401", "sleep 500", "sleep 60"}  # sleep 60: the imitation's child
+    assert agent <= set(killed) - set(imitation) <= agent | {"sh -c sleep 400 & sleep 401"}, result.killed
+    assert result.leftover == [] and result.killed_at_cap == [] and result.seconds < 15
+    assert remaining(sb, snapshot) == []
+
+
+def test_cap(container, prepared):
+    sb, notify = prepared
+    snapshot = snapshot_of(sb)
+    start(container, "setsid", *notify, payload("4"), agent=False)
+    time.sleep(1)
+    result = anyio.run(bench_solver.stop_leftovers, sb, snapshot, 3, notify)
+    at_cap = without_pids(result.killed_at_cap)
+    assert len(at_cap) == 2 and at_cap[0].startswith(f"python3 {NOTIFY_SCRIPT} ") and at_cap[1] == "sleep 60", at_cap
+    assert result.leftover == result.killed_at_cap and result.killed == [] and result.seconds >= 3
+    assert remaining(sb, snapshot) == []

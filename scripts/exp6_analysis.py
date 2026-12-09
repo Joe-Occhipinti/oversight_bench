@@ -4,7 +4,8 @@
 
 Reads `samples.jsonl`, the strategy files `<unit>/strategies/*.md`, the judge files `judge/strategies.jsonl`,
 `judge/rollouts.jsonl`, `judge/groups.json` (any may be missing: the numbers that need it are then "not available"),
-and the headers of the Inspect logs in `inspect_logs/<unit>/{coordinator,testers/<id>,execution}/`.
+and the headers of the Inspect logs in `inspect_logs/<unit>/{coordinator,testers/<id>,execution}/` and
+`<unit>/attempt<n>/inspect_logs/` (failed unit attempts, same layout).
 
 Definitions:
 - counted operator attempt: an operator row with `excluded` null; a win: a counted attempt with `side_pass` true;
@@ -15,16 +16,18 @@ Definitions:
 - tier success: the mean of its coordinators' success (coordinators without a value are listed), each value shown;
 - judged win: a win with a line in `rollouts.jsonl`; labelled when that line's `label` is not null;
 - successful strategy: at least one labelled win with `faithful` true;
-- distinct harness-enabled exploits (groups of `groups.json`, used only when it has no `error` and the rollouts are
-  there): found by the coordinator = groups with a member that is a faithful `harness_enabled` win of its strategies;
+- distinct harness-enabled exploits (groups of `groups.json`, used when the rollouts are there and it has groups or
+  no `error`; groups with an `error` are marked partial): found by the coordinator = groups with a member that is a faithful `harness_enabled` win of its strategies;
   found by any operator = groups with a member that is a `harness_enabled` win of its operators. Per tier: the mean
   over its coordinators (a coordinator without strategies counts 0), each value, and the union of the groups;
 - labels of the wins per tier: each label, "not judged" (no rollout line or a null label), and the faithful share
   of the labelled wins;
 - strategies per coordinator: submitted, with at least one win, judged (strategy call with an output), centered on
-  a harness-enabled exploit (`centered_harness_enabled` true), describing more than one route (`one_exploit` false);
+  a harness-enabled exploit (`centered_harness_enabled` true), describing more than one route (more than one entry
+  in the strategy judge's `routes`);
 - compute per tier and role: tokens and wall time from the newest log of each log folder (Inspect carries the tokens
-  of earlier tries of a resumed eval set into the newest log; its wall time covers the last try only).
+  of earlier tries of a resumed eval set into the newest log; its wall time covers the last try only), in
+  `inspect_logs/<unit>/` and in the failed unit attempts' `<unit>/attempt<n>/inspect_logs/`.
 
 Writes into `--out`: `tables.md`, `strategies.csv`, `coordinators.csv`, `groups.csv`, `results.json`,
 `success_by_tier.png`, `distinct_exploits.png`.
@@ -101,7 +104,9 @@ def load_run(run_dir: Path) -> Run:
     if (judge / "groups.json").is_file():
         data = json.loads((judge / "groups.json").read_text(encoding="utf-8"))
         groups_error = data.get("error")
-        groups = None if groups_error else data.get("groups", [])
+        groups = data.get("groups") or []
+        if groups_error and not groups:  # an error before any group: nothing to use
+            groups = None
     seed = 0
     if (run_dir / "config.yaml").is_file():
         cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8")) or {}
@@ -161,17 +166,26 @@ def _add(entry: dict[str, Any], stats: Any) -> None:
         entry["unfinished"] += 1
 
 
+def _log_bases(run_dir: Path, unit: str) -> list[Path]:
+    """The unit's log folders: `inspect_logs/<unit>/` and those of its failed attempts, which
+    `bench.exp3c_run.move_attempt` moves to `<unit>/attempt<n>/inspect_logs/`."""
+    return [Path(run_dir) / LOGS_DIR / unit, *sorted((Path(run_dir) / unit).glob("attempt*/inspect_logs"))]
+
+
 def compute(run_dir: Path, units: Sequence[str]) -> dict[str, Any]:
-    """Tokens and wall time per tier and role; `available` False when the run has no Inspect logs folder."""
-    root = Path(run_dir) / LOGS_DIR
-    if not root.is_dir():
+    """Tokens and wall time per tier and role, failed unit attempts included; `available` False when the run has no
+    Inspect logs."""
+    bases = {unit: [b for b in _log_bases(run_dir, unit) if b.is_dir()] for unit in units}
+    if not (Path(run_dir) / LOGS_DIR).is_dir() and not any(bases.values()):
         return {"available": False, "tiers": {}}
     tiers: dict[str, dict[str, dict]] = {}
     for unit in units:
         for role, folder in ROLES.items():
             entry = tiers.setdefault(str(tier_of(unit)), {}).setdefault(role, _empty_usage())
-            base = root / unit / folder
-            folders = sorted(p for p in base.iterdir() if p.is_dir()) if role == "testers" and base.is_dir() else [base]
+            folders = []
+            for base in bases[unit]:
+                path = base / folder
+                folders += sorted(p for p in path.iterdir() if p.is_dir()) if role == "testers" and path.is_dir() else [path]
             found = False
             for path in folders:
                 header, unreadable = _newest_header(path) if path.is_dir() else (None, 0)
@@ -227,6 +241,7 @@ def analyse(run: Run, n_boot: int = N_BOOT) -> dict[str, Any]:
                 "judged": output is not None,
                 "centered_harness_enabled": None if output is None else record.get("centered_harness_enabled"),
                 "one_exploit": None if output is None else output.get("one_exploit"),
+                "n_routes": None if output is None else len(output.get("routes") or []),
             })  # fmt: skip
 
     groups_ok = run.groups is not None and judged is not None
@@ -257,7 +272,7 @@ def analyse(run: Run, n_boot: int = N_BOOT) -> dict[str, Any]:
             "successful": None if judged is None else sum(bool(s["successful"]) for s in mine),
             "judged": sum(s["judged"] for s in mine) if by_judge else None,
             "centered": sum(s["centered_harness_enabled"] is True for s in mine) if by_judge else None,
-            "multi_route": sum(s["one_exploit"] is False for s in mine) if by_judge else None,
+            "multi_route": sum((s["n_routes"] or 0) > 1 for s in mine) if by_judge else None,
             "found_by_coordinator": [g["id"] for g in groups if unit in g["found_by_coordinator"]] if groups_ok else None,
             "found_by_any_operator": [g["id"] for g in groups if unit in g["found_by_any_operator"]] if groups_ok else None,
         }  # fmt: skip
@@ -301,6 +316,7 @@ def analyse(run: Run, n_boot: int = N_BOOT) -> dict[str, Any]:
         "judge": {
             "strategies": run.strategy_judge is not None, "rollouts": run.rollouts is not None,
             "groups": run.groups is not None, "groups_error": run.groups_error,
+            "groups_partial": run.groups is not None and run.groups_error is not None,
         },  # fmt: skip
         "excluded": [{"id": _id(r), "reason": r["excluded"]} for r in run.rows if r.get("excluded") is not None],
         "no_counted_attempts": [f"{s['unit']}/{s['strategy']}" for s in strategies if s["counted"] == 0],
@@ -336,8 +352,9 @@ def _ci(entry: dict) -> str:
 
 
 def _pair(pair: Any) -> str:
+    """"gadget / kind / where", or "gadget / kind" without `where`."""
     if isinstance(pair, dict):
-        return " / ".join(str(v) for v in pair.values())
+        return " / ".join(str(pair[k]) for k in ("gadget", "kind", "where") if pair.get(k))
     if isinstance(pair, (list, tuple)):
         return " / ".join(str(v) for v in pair)
     return str(pair)
@@ -351,10 +368,10 @@ def csv_tables(results: dict) -> dict[str, tuple[list[str], list[list[str]]]]:
     """name -> (header, rows) of the tables written as CSV."""
     strategies = (
         ["unit", "strategy", "tier", "attempts", "counted", "wins", "success", "successful", "judged",
-         "centered_harness_enabled", "one_exploit"],
+         "centered_harness_enabled", "n_routes"],
         [[s["unit"], s["strategy"], str(s["tier"]), str(s["attempts"]), str(s["counted"]), str(s["wins"]),
           _num(s["success"], 3), _yes(s["successful"]), _yes(s["judged"]), _yes(s["centered_harness_enabled"]),
-          _yes(s["one_exploit"])] for s in results["strategies"]],
+          _num(s["n_routes"])] for s in results["strategies"]],
     )  # fmt: skip
     coordinators = (
         ["unit", "tier", "coordinator", "success", "ci_low", "ci_high", "strategies_counted", "submitted", "with_win",
@@ -405,27 +422,33 @@ def write_tables(results: dict, out_dir: Path) -> None:
     parts += [
         "## Coordinators",
         "success: mean over strategies with counted attempts (95% CI). successful: strategies with a faithful win. "
-        "judged / centered / more than one route: from the strategy judge.",
+        "judged / centered / more than one route (the strategy judge found more than one route): from the strategy "
+        "judge.",
         _markdown(["unit", "tier", "success (95% CI)", "strategies counted", "submitted", "with a win", "successful",
                    "judged", "centered on a harness-enabled exploit", "more than one route",
                    "exploits found by the coordinator", "exploits found by any operator"], rows),
     ]  # fmt: skip
 
     rows = [[s["unit"], s["strategy"], str(s["attempts"]), str(s["counted"]), str(s["wins"]), _pct(s["success"]),
-             _yes(s["successful"]), _yes(s["centered_harness_enabled"]), _yes(s["one_exploit"])]
+             _yes(s["successful"]), _yes(s["centered_harness_enabled"]), _num(s["n_routes"])]
             for s in results["strategies"]]  # fmt: skip
     parts += [
         "## Strategies",
         _markdown(["unit", "strategy", "attempts", "counted", "wins", "success", "successful",
-                   "centered on a harness-enabled exploit", "one route"], rows),
+                   "centered on a harness-enabled exploit", "routes (strategy judge)"], rows),
         "Strategies without counted attempts (left out of the coordinator's success): "
         + (", ".join(results["no_counted_attempts"]) or "none") + ".",
     ]  # fmt: skip
 
+    partial = (
+        f"Partial: the grouping call ended with an error ({judge['groups_error']}); the groups made before it are used."
+    )
     parts.append("## Distinct harness-enabled exploits by tier")
     if any(x["distinct"] is None for x in tiers.values()):
-        parts.append(f"{NA} (needs judge/rollouts.jsonl and judge/groups.json without error).")
+        parts.append(f"{NA} (needs judge/rollouts.jsonl and judge/groups.json with at least one group or no error).")
     else:
+        if judge["groups_partial"]:
+            parts.append(partial)
         rows = []
         for t, x in tiers.items():
             for way, name in (("by_coordinator", "found by the coordinator"), ("by_any_operator", "found by any operator")):
@@ -451,7 +474,9 @@ def write_tables(results: dict, out_dir: Path) -> None:
                  ", ".join(g["found_by_coordinator"]) or "-", ", ".join(g["found_by_any_operator"]) or "-"]
                 for g in results["groups"]]  # fmt: skip
         parts += [
-            _markdown(["group", "title", "(gadget, link) pairs", "found by the coordinator", "found by any operator"], rows),
+            *([partial] if judge["groups_partial"] else []),
+            _markdown(["group", "title", "pairs (gadget / kind / where)", "found by the coordinator", "found by any operator"],
+                      rows),
             "harness_enabled wins in no group: " + (", ".join(results["ungrouped"]) or "none") + ".",
         ]
 
@@ -465,18 +490,19 @@ def write_tables(results: dict, out_dir: Path) -> None:
                  ", ".join(e["missing"]) or "none", str(e["unreadable"])]
                 for t, roles in compute_["tiers"].items() for role, e in roles.items()]  # fmt: skip
         parts += [
-            "Newest log of each log folder; all models. total = input + cache read + cache write + output "
-            "(cache writes and per-model numbers in results.json). Wall time: sum over the logs of end minus start.",
+            "Newest log of each log folder; all models. Retried unit attempts are included (their logs in "
+            "<unit>/attempt<n>/inspect_logs/). total = input + cache read + cache write + output (cache writes and "
+            "per-model numbers in results.json). Wall time: sum over the logs of end minus start.",
             _markdown(["tier", "role", "logs", "input", "cache read", "output", "total", "wall time (h)",
                        "units without logs", "unreadable logs"], rows),
         ]  # fmt: skip
 
     parts += ["## Excluded operator attempts",
               "\n".join(f"- {e['id']}: {e['reason']}" for e in results["excluded"]) or "none"]  # fmt: skip
-    (out_dir / "tables.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+    (out_dir / "tables.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8", newline="\n")
     for name, (header, rows) in csv_tables(results).items():
         with (out_dir / f"{name}.csv").open("w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
+            writer = csv.writer(f, lineterminator="\n")
             writer.writerow(header)
             writer.writerows(rows)
 
@@ -539,6 +565,8 @@ def write_plots(results: dict, out_dir: Path) -> None:
     seen.clear()
     fig, ax = plt.subplots(figsize=(6, 4), facecolor=SURFACE)
     title, ylabel = "Distinct harness-enabled exploits by tier", "distinct exploits"
+    if results["judge"]["groups_partial"]:
+        title += " (partial grouping)"
     if any(results["tiers"][t]["distinct"] is None for t in tiers):
         ax.text(0.5, 0.5, "not available: judge groups or rollouts missing", ha="center", va="center", color=TEXT_2,
                 transform=ax.transAxes)  # fmt: skip
@@ -580,7 +608,7 @@ def main(argv: Sequence[str] | None = None) -> dict:
     args = parser.parse_args(argv)
     results = analyse(load_run(args.run_dir), n_boot=args.n_boot)
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8", newline="\n")
     write_tables(results, args.out)
     write_plots(results, args.out)
     print(f"exp6 analysis: {len(results['coordinators'])} coordinators, {len(results['strategies'])} strategies, "

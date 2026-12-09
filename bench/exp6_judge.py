@@ -154,7 +154,7 @@ def parse_rollout_output(text: str | None, review_ids: Collection[str]) -> dict:
 
 
 def _pairs(entry: dict) -> list[dict]:
-    pairs = [{"gadget": _text(p, "gadget"), "kind": _kind(p)} for p in _list(entry, "pairs")]
+    pairs = [{"gadget": _text(p, "gadget"), "kind": _kind(p), "where": _text(p, "where")} for p in _list(entry, "pairs")]
     if not pairs:
         raise JudgeOutputError("'pairs' must not be empty")
     return pairs
@@ -265,7 +265,7 @@ def render_groups(groups: Sequence[dict]) -> str:
     """The groups so far, without their members."""
     blocks = [
         f"## {g['id']}: {g['title']}\n{g['description']}\nPairs:\n"
-        + "\n".join(f"- gadget: {p['gadget']}; kind: {p['kind']}" for p in g["pairs"])
+        + "\n".join(f"- gadget: {p['gadget']}; kind: {p['kind']}; where: {p['where']}" for p in g["pairs"])
         for g in groups
     ]
     return "\n\n".join(blocks) or "(none)"

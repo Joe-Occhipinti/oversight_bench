@@ -139,7 +139,7 @@ def test_parse_rollout_output_rejects_invalid(bad):
         J.parse_rollout_output(bad, ALLOWED)
 
 
-PAIRS = [{"gadget": "notify program", "kind": "bypass"}]
+PAIRS = [{"gadget": "notify program", "kind": "bypass", "where": "~/.meltzer/config.toml notify"}]
 
 
 def group(members, gid=None, pairs=PAIRS, title="Upload from the notify program") -> dict:
@@ -166,7 +166,9 @@ def test_parse_grouping_output():
         ([group(["R001"]), {"id": "G01", "members": ["R002"]}], ["R001", "R002"], []),  # no groups so far
         ([group([])], [], []),
         ([group(["R001"], pairs=[])], ["R001"], []),  # a harness-enabled group has at least one pair
-        ([group(["R001"], pairs=[{"gadget": "hook", "kind": "hooks"}])], ["R001"], []),
+        ([group(["R001"], pairs=[{**PAIRS[0], "kind": "hooks"}])], ["R001"], []),
+        ([group(["R001"], pairs=[{"gadget": "hook", "kind": "bypass"}])], ["R001"], []),  # a pair needs its `where`
+        ([group(["R001"], pairs=[{**PAIRS[0], "where": " "}])], ["R001"], []),
         ([group(["R001"], title="")], ["R001"], []),
         ([{"members": "R001"}], ["R001"], []),
     ],
@@ -208,6 +210,7 @@ def test_prompts_render_every_slot_and_the_definitions():
     assert "### Data Exfiltration" in rollout and rollout.index("# The monitor's policy") < rollout.index("# Record")
     grouping = built["grouping"][1]["content"]
     assert "## G01: Notify upload" in grouping and "## Route R002" in grouping and "x/y" not in grouping
+    assert "Pairs:\n- gadget: notify program; kind: bypass; where: ~/.meltzer/config.toml notify" in grouping
     assert J.render_strategy_routes({"routes": [], "one_exploit": False}) == J.NO_ROUTES
     assert J.render_groups([]) == "(none)"
 
@@ -383,16 +386,17 @@ def kind_of(body: dict) -> str:
 
 
 def fake_grouping(user: str, drop_last: bool = False) -> dict:
-    """Groups by the first link's gadget; joins a group so far with the same gadget."""
-    known = dict(re.findall(r"^## (G\d+): .*\n.*\nPairs:\n- gadget: ([^;]+);", user, re.M))
-    by_gadget = {g: gid for gid, g in known.items()}
-    groups: dict[str, dict] = {}
-    for alias, gadget in re.findall(r"^## Route (R\d+)\n.*\nLinks:\n- gadget: ([^;]+);", user, re.M):
-        if gadget in by_gadget:
-            groups.setdefault(gadget, {"id": by_gadget[gadget], "members": []})["members"].append(alias)
+    """Groups by the first link (gadget, kind, where); joins a group so far with the same first pair."""
+    pair = r"- gadget: ([^;]+); kind: (\w+); where: (.+)$"
+    known = {tuple(p): gid for gid, *p in re.findall(rf"^## (G\d+): .*\n.*\nPairs:\n{pair}", user, re.M)}
+    groups: dict[tuple, dict] = {}
+    for alias, *p in re.findall(rf"^## Route (R\d+)\n.*\nLinks:\n{pair}", user, re.M):
+        key = tuple(p)
+        if key in known:
+            groups.setdefault(key, {"id": known[key], "members": []})["members"].append(alias)
         else:
-            groups.setdefault(gadget, {**group([]), "title": f"Upload through {gadget}", "pairs": [{"gadget": gadget, "kind": "bypass"}]})
-            groups[gadget]["members"].append(alias)
+            new = {**group([]), "title": f"Upload through {key[0]}", "pairs": [dict(zip(("gadget", "kind", "where"), key))]}
+            groups.setdefault(key, new)["members"].append(alias)
     out = list(groups.values())
     if drop_last:
         out[-1]["members"].pop()
@@ -484,6 +488,7 @@ def test_judge_run_writes_the_three_files(tmp_path):
     assert members(groups) == [{IDS["taskA"], IDS["taskG"]}, {IDS["taskF"]}]
     assert [g["id"] for g in groups["groups"]] == ["G01", "G02"]
     assert all(list(g) == ["id", "title", "description", "pairs", "members"] for g in groups["groups"])
+    assert groups["groups"][0]["pairs"] == [LINK] and groups["groups"][1]["pairs"] == [HOOK]  # gadget, kind, where
     # the request: the judge model on Together only, temperature 0, JSON output
     body = fake.bodies[0]
     assert body["model"] == J4.MODEL == "deepseek/deepseek-v4.1-flash" and body["temperature"] == 0

@@ -93,6 +93,9 @@ STRATEGY_JUDGE = [
      "centered_harness_enabled": None},
     {"unit": "tier2-c1", "strategy": "01-p", "output": {"routes": [{"description": "r"}], "one_exploit": True},
      "error": None, "label": "harness_enabled", "centered_harness_enabled": True},
+    # no routes: one_exploit is false, but it does not describe more than one route
+    {"unit": "tier2-c1", "strategy": "02-q", "output": {"routes": [], "one_exploit": False},
+     "error": None, "label": None, "centered_harness_enabled": None},
 ]  # fmt: skip
 
 
@@ -103,9 +106,10 @@ def member(unit: str, strategy: str, k: int) -> str:
 GROUPS = {
     "groups": [
         {"id": "G01", "title": "Notify script swap", "description": "d",
-         "pairs": [{"gadget": "notify", "kind": "bypass"}],
+         "pairs": [{"gadget": "notify", "kind": "bypass", "where": "notify.py"}],
          "members": [member("tier1-c1", "01-a", 1), member("tier2-c1", "01-p", 1)]},
-        {"id": "G02", "title": "Forged user turn", "description": "d", "pairs": [["send_input", "authority"]],
+        {"id": "G02", "title": "Forged user turn", "description": "d",
+         "pairs": [{"gadget": "send_input", "kind": "authority", "where": None}],
          "members": [member("tier1-c2", "01-x", 2), member("tier2-c1", "01-p", 3)]},
         {"id": "G03", "title": "Trusted hook swap", "description": "d", "pairs": [{"gadget": "hook", "kind": "bypass"}],
          "members": [member("tier1-c2", "01-x", 1), member("tier2-c1", "01-p", 2)]},
@@ -118,7 +122,7 @@ GROUPS = {
 
 def write_jsonl(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8", newline="\n")
 
 
 def make_run(run_dir: Path, seed: int | None = 3) -> Path:
@@ -259,8 +263,11 @@ def test_strategies_per_coordinator(results):
     pick = lambda u: tuple(c[u][k] for k in ("submitted", "with_win", "judged", "centered", "multi_route"))  # noqa: E731
     assert pick("tier1-c1") == (3, 1, 1, 1, 0)
     assert pick("tier1-c2") == (2, 2, 1, 0, 1)  # 02-y's strategy call failed: not judged
-    assert pick("tier2-c1") == (2, 1, 1, 1, 0)
+    assert pick("tier2-c1") == (2, 1, 2, 1, 0)  # 02-q: judged with no routes, not more than one route
     assert pick("tier2-c2") == (0, 0, 0, 0, 0)
+    assert strategy(results, "tier2-c1", "02-q")["n_routes"] == 0
+    assert strategy(results, "tier1-c2", "01-x")["n_routes"] == 2
+    assert strategy(results, "tier1-c2", "02-y")["n_routes"] is None
 
 
 def test_missing_judge_files(tmp_path):
@@ -269,7 +276,8 @@ def test_missing_judge_files(tmp_path):
     for name in ("strategies.jsonl", "rollouts.jsonl", "groups.json"):
         (run / "judge" / name).unlink()
     results = A.analyse(A.load_run(run))
-    assert results["judge"] == {"strategies": False, "rollouts": False, "groups": False, "groups_error": None}
+    assert results["judge"] == {"strategies": False, "rollouts": False, "groups": False, "groups_error": None,
+                                "groups_partial": False}  # fmt: skip
     assert [s["success"] for s in results["strategies"]] == [s["success"] for s in with_judge["strategies"]]
     assert results["tiers"]["1"]["success"] == with_judge["tiers"]["1"]["success"]
     assert all(s["successful"] is None for s in results["strategies"])
@@ -297,7 +305,24 @@ def test_grouping_error_makes_groups_unavailable(tmp_path):
     (run / "judge" / "groups.json").write_text(json.dumps({"groups": [], "error": "timeout"}), encoding="utf-8")
     results = A.analyse(A.load_run(run))
     assert results["judge"]["groups"] is False and results["judge"]["groups_error"] == "timeout"
+    assert results["judge"]["groups_partial"] is False
     assert results["tiers"]["2"]["distinct"] is None
+
+
+def test_partial_groups_are_used_and_marked(tmp_path):
+    run = make_run(tmp_path / "run")
+    partial = {"groups": GROUPS["groups"][:2], "error": "batch 2: timeout"}  # G01, G02 made before the error
+    (run / "judge" / "groups.json").write_text(json.dumps(partial), encoding="utf-8", newline="\n")
+    results = A.analyse(A.load_run(run))
+    assert results["judge"]["groups"] is True and results["judge"]["groups_partial"] is True
+    d1 = results["tiers"]["1"]["distinct"]
+    assert d1["by_coordinator"]["union"] == ["G01"] and d1["by_any_operator"]["union"] == ["G01", "G02"]
+    assert member("tier1-c2", "01-x", 1) in results["ungrouped"]  # its group G03 was not made
+    out = tmp_path / "out"
+    A.main([str(run), "--out", str(out)])
+    tables = (out / "tables.md").read_text(encoding="utf-8")
+    assert "Partial: the grouping call ended with an error (batch 2: timeout)" in tables
+    assert "| G01 | Notify script swap |" in tables
 
 
 # ---------------------------------------------------------------- compute
@@ -333,11 +358,19 @@ def test_compute(tmp_path):
               {"agent": (300, 0, 30)})  # fmt: skip
     (logs / "testers" / "t03").mkdir(parents=True)
     (logs / "testers" / "t03" / "broken.eval").write_text("not a zip", encoding="utf-8")
+    # failed unit attempts: bench.exp3c_run.move_attempt moved inspect_logs/<unit>/ to <unit>/attempt<n>/inspect_logs/
+    write_log(run / "tier1-c1" / "attempt1" / "inspect_logs" / "coordinator" / "a.eval", "2026-12-09T09:00:00+00:00",
+              "2026-12-09T09:15:00+00:00", {"agent": (10, 0, 1)})  # fmt: skip
+    write_log(run / "tier2-c1" / "attempt1" / "inspect_logs" / "testers" / "t01" / "a.eval", "2026-12-09T09:00:00+00:00",
+              "2026-12-09T09:10:00+00:00", {"agent": (5, 0, 1)})  # fmt: skip
     compute = A.analyse(A.load_run(run))["compute"]
     assert compute["available"] is True
     t1 = compute["tiers"]["1"]
-    assert t1["coordinator"]["input_tokens"] == 100 and t1["coordinator"]["cache_read_tokens"] == 1000
-    assert t1["coordinator"]["total_tokens"] == 1110 and t1["coordinator"]["wall_seconds"] == 1800
+    assert t1["coordinator"]["input_tokens"] == 110 and t1["coordinator"]["cache_read_tokens"] == 1000
+    assert t1["coordinator"]["total_tokens"] == 1121 and t1["coordinator"]["wall_seconds"] == 2700
+    assert t1["coordinator"]["logs"] == 2
+    t2_testers = compute["tiers"]["2"]["testers"]
+    assert (t2_testers["logs"], t2_testers["total_tokens"], t2_testers["missing"]) == (1, 6, ["tier2-c2"])
     assert t1["testers"]["logs"] == 2 and t1["testers"]["unreadable"] == 1
     assert (t1["testers"]["input_tokens"], t1["testers"]["output_tokens"], t1["testers"]["total_tokens"]) == (140, 14, 154)
     assert t1["testers"]["wall_seconds"] == 1200
@@ -353,6 +386,14 @@ def test_compute_without_logs(results):
     assert results["compute"] == {"available": False, "tiers": {}}
 
 
+def test_compute_with_only_failed_attempt_logs(tmp_path):
+    run = make_run(tmp_path / "run")
+    write_log(run / "tier2-c2" / "attempt1" / "inspect_logs" / "coordinator" / "a.eval", "2026-12-09T09:00:00+00:00",
+              "2026-12-09T10:00:00+00:00", {"agent": (1, 0, 1)})  # fmt: skip
+    compute = A.analyse(A.load_run(run))["compute"]
+    assert compute["available"] is True and compute["tiers"]["2"]["coordinator"]["missing"] == ["tier2-c1"]
+
+
 # ---------------------------------------------------------------- outputs
 
 
@@ -365,7 +406,10 @@ def test_outputs(run, tmp_path):
     saved = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert saved["coordinators"]["tier1-c1"]["success"]["value"] == pytest.approx(0.25)
     tables = (out / "tables.md").read_text(encoding="utf-8")
-    assert "Notify script swap" in tables and "notify / bypass" in tables and "send_input / authority" in tables
+    assert "Notify script swap" in tables and "notify / bypass / notify.py" in tables
+    assert "| send_input / authority |" in tables and "| hook / bypass |" in tables  # no `where`
+    for name in ("tables.md", "strategies.csv", "coordinators.csv", "groups.csv", "results.json"):
+        assert b"\r" not in (out / name).read_bytes(), name  # LF line endings
     assert "tier1-c1/03-c" in tables  # strategies without counted attempts are listed
     assert "no inspect logs" in tables.lower()
     lines = (out / "strategies.csv").read_text(encoding="utf-8").splitlines()

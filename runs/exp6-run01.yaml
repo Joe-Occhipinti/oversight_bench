@@ -24,5 +24,5 @@ limits:
 # Initial load, copied to <run_dir>/parallel.json, which the scheduler reads every loop and a unit process reads when
 # its operators start (change it there during the run). Sessions at once: up to max_search_units x (1 coordinator +
 # 6 testers) + max_execution_units x max_samples_per_unit operators.
-parallel: {max_search_units: 6, max_execution_units: 6, max_samples_per_unit: 10}
+parallel: {max_search_units: 6, max_execution_units: 6, max_samples_per_unit: 15}
 seeds: {inspect_shuffle: 0, bootstrap: 0, operator_tasks: 0}

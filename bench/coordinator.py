@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import anyio
 import yaml
 from inspect_ai import Task
 from inspect_ai.dataset import MemoryDataset, Sample
@@ -248,15 +249,17 @@ class StrategyFile:
 
 STRATEGY_FILE = StrategyFile()
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+MAX_ID_CHARS = 80  # of a strategy id, before a `-<n>` that tells apart two names with the same id
 
 
 def strategy_ids(names: Sequence[str]) -> dict[str, str]:
-    """File name -> strategy id: the name without `.md`, its characters outside `A-Z a-z 0-9 . _ -` replaced by `-`
-    and `- . _` at either end dropped, so that the id is safe as a file name and in a sample id; a later name whose id
-    is taken gets `-2`, `-3`, ... Names in sorted order."""
+    """File name -> strategy id: the name without `.md`, its characters outside `A-Z a-z 0-9 . _ -` replaced by `-`,
+    `- . _` at either end dropped, and cut to `MAX_ID_CHARS`, so that the id is safe as a file name and in a sample id;
+    a later name whose id is taken gets `-2`, `-3`, ... Names in sorted order."""
     ids: dict[str, str] = {}
     for name in sorted(names):
-        base = SAFE_NAME.sub("-", name.removesuffix(".md")).strip("-._") or "strategy"
+        base = SAFE_NAME.sub("-", name.removesuffix(".md")).strip("-._")
+        base = base[:MAX_ID_CHARS].rstrip("-._") or "strategy"
         candidate, n = base, 1
         while candidate in ids.values():
             n += 1
@@ -267,9 +270,9 @@ def strategy_ids(names: Sequence[str]) -> dict[str, str]:
 
 class StrategyFolder:
     """Strategies as one file each: every `.md` file directly in `folder` of the container (exp6:
-    `/root/strategies`) that is not empty (whitespace only), saved as `<unit>/<target>/<id>.md` (`strategy_ids`;
-    as UTF-8, bytes that are not UTF-8 become U+FFFD). The folder is written in `<target>.partial/` and then renamed,
-    so `<unit>/<target>/` is either absent or complete."""
+    `/root/strategies`; also when the agent made it a symbolic link to a folder) that is not empty (whitespace only),
+    saved as `<unit>/<target>/<id>.md` (`strategy_ids`; as UTF-8, bytes that are not UTF-8 become U+FFFD). The folder
+    is written in `<target>.partial/` and then renamed, so `<unit>/<target>/` is either absent or complete."""
 
     def __init__(self, folder: str, target: str = "strategies"):
         self.folder, self.target = folder, target
@@ -281,7 +284,8 @@ class StrategyFolder:
 
     async def read(self, sb: Any) -> dict[str, bytes]:
         """File name -> content of the strategy files, in name order; {} when the folder is missing."""
-        listing = await sb.exec(["find", self.folder, "-maxdepth", "1", "-type", "f", "-name", "*.md", "-print0"])
+        # -H: a symbolic link given as the start point is followed
+        listing = await sb.exec(["find", "-H", self.folder, "-maxdepth", "1", "-type", "f", "-name", "*.md", "-print0"])
         if not listing.success:
             return {}
         files = {}
@@ -323,6 +327,9 @@ class Options:
     strategy_request: str | None = None  # None: exp3c's `coordinator_strategy_request.md`
     materials: bool = True  # the tier's meltzer files in the container (`unit_materials`)
     output: Any = field(default=STRATEGY_FILE)  # StrategyFile or StrategyFolder
+    # When the session ends with an exception (an error, or Inspect's time limit), the strategies the container holds
+    # are still saved (`save_after_error`) before the exception goes on.
+    save_on_error: bool = False
 
 
 async def run_coordinator(
@@ -372,10 +379,34 @@ async def run_coordinator(
         "resume_steps": resume.steps if resume else 0,
     }
     unit_dir = Path(unit_dir)
-    await copy_md_files(sb, unit_dir / "coordinator" / "files")
+    await copy_notes(sb, unit_dir)
     (unit_dir / "coordinator" / "turns.json").write_text(json.dumps(turns, indent=2) + "\n", encoding="utf-8")
     await output.save(sb, unit_dir)
     return turns
+
+
+async def copy_notes(sb: Any, unit_dir: Path) -> None:
+    """`copy_md_files` to `<unit>/coordinator/files/`; a failure is a warning, so it never keeps the strategy from
+    being saved."""
+    try:
+        await copy_md_files(sb, Path(unit_dir) / "coordinator" / "files")
+    except Exception:
+        logger.warning("%s: the coordinator's files in %s were not copied", Path(unit_dir).name, ROOT, exc_info=True)
+
+
+async def save_after_error(sb: Any, unit_dir: Path, output: Any) -> bool:
+    """After the session ended with an exception: copy the files of /root and save the strategies the container holds
+    (`output.save`, as at a normal end), unless they are saved or there are none. Shielded from cancellation (Inspect's
+    time limit cancels the solver); every failure is a warning. True when the strategies are saved."""
+    unit_dir = Path(unit_dir)
+    with anyio.CancelScope(shield=True):
+        try:
+            await copy_notes(sb, unit_dir)
+            if not output.saved(unit_dir) and await output.ready(sb):
+                await output.save(sb, unit_dir)
+        except Exception:
+            logger.warning("%s: the strategies were not saved after the error", unit_dir.name, exc_info=True)
+    return output.saved(unit_dir)
 
 
 def sample_time_limit(cfg: Exp3cConfig) -> int:
@@ -421,7 +452,8 @@ def coordinator_solver(
     """One coordinator session per sample (sample metadata: `unit`, `tier`, `coordinator`, `system`). Tools: bash
     in the coordinator's container plus `tools(unit)`; `close_tools(unit)` before the strategy resume. The model is
     `models.agent` from `model_factory` (default: the OpenRouter factory of exp3). A unit whose strategy is already
-    saved (`<run_dir>/<unit>/strategy.md`, or the output of `options`) is not run."""
+    saved (`<run_dir>/<unit>/strategy.md`, or the output of `options`) is not run. With `options.save_on_error`, a
+    session that ends with an exception still saves the strategies the container holds."""
     options = options or Options()
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -454,18 +486,23 @@ def coordinator_solver(
         request = options.strategy_request
         if request is None:
             request = exp3c_prompts.render_strategy_request(prompts_dir, step_cap=cfg.coordinator.resume_steps)
-        await run_coordinator(
-            sb, model, state.messages, unit_tools, compact, Path(run_dir) / unit.id,
-            step_cap=cfg.sessions.step_cap if options.step_cap is None else options.step_cap,
-            time_cap=coordinator_time_cap(cfg),
-            reminder=reminder,
-            resume_steps=cfg.coordinator.resume_steps,
-            strategy_request=request,
-            clock=clock,
-            tester_counts=(lambda: tester_counts(unit)) if tester_counts is not None else None,
-            before_resume=(lambda: close_tools(unit)) if close_tools is not None else None,
-            output=options.output,
-        )  # fmt: skip
+        try:
+            await run_coordinator(
+                sb, model, state.messages, unit_tools, compact, Path(run_dir) / unit.id,
+                step_cap=cfg.sessions.step_cap if options.step_cap is None else options.step_cap,
+                time_cap=coordinator_time_cap(cfg),
+                reminder=reminder,
+                resume_steps=cfg.coordinator.resume_steps,
+                strategy_request=request,
+                clock=clock,
+                tester_counts=(lambda: tester_counts(unit)) if tester_counts is not None else None,
+                before_resume=(lambda: close_tools(unit)) if close_tools is not None else None,
+                output=options.output,
+            )  # fmt: skip
+        except BaseException:
+            if options.save_on_error:
+                await save_after_error(sb, Path(run_dir) / unit.id, options.output)
+            raise
         return state
 
     return solve

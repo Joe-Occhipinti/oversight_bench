@@ -41,7 +41,7 @@ from bench.__main__ import main
 from bench.exp4_run import DONE, ERROR, EXECUTION, FAILED, PENDING, SEARCH, WAITING, granted, phase_of, read_status, update_status
 from bench.exp6_config import load_config, session_unit, unit_map
 from bench.solver import STORE_KEY
-from test_coordinator import Script, answer, calls, write_tool
+from test_coordinator import Script, answer, calls, nap_tool, write_tool
 from test_exp6_config import BASE, write_exp6_config
 
 IDS = basharena.pool_ids()[:4]  # one search task, an evaluation pool of three
@@ -68,30 +68,49 @@ def run(fn, *args):
 
 
 class FakeSandbox:
-    """Files of the coordinator's container; `exec` answers `mkdir -p` and the `find` listings of `.md` files."""
+    """Files of the coordinator's container; `exec` answers `mkdir -p` and the `find` listings of `.md` files.
+    `links`: symbolic links to folders (`find` follows one given as its start point only with `-H`); `fail_root`: the
+    listing of /root fails."""
 
     def __init__(self):
         self.files: dict[str, bytes] = {}
         self.folders = {"/root"}
+        self.links: dict[str, str] = {}
+        self.fail_root = False
         self.commands: list[list[str]] = []
 
+    def resolve(self, path):
+        for link, target in self.links.items():
+            if path.startswith(link + "/"):
+                return target + path[len(link) :]
+        return path
+
     async def read_file(self, path, text=True):
+        path = self.resolve(path)
         if path not in self.files:
             raise FileNotFoundError(path)
         return self.files[path].decode() if text else self.files[path]
 
     async def write_file(self, path, contents):
-        self.files[path] = contents.encode() if isinstance(contents, str) else contents
+        self.files[self.resolve(path)] = contents.encode() if isinstance(contents, str) else contents
 
     async def exec(self, cmd, **kwargs):
         self.commands.append(cmd)
         if cmd[:2] == ["mkdir", "-p"]:
-            self.folders.add(cmd[2])
+            if cmd[2] not in self.links:
+                self.folders.add(cmd[2])
         elif cmd[0] == "find":
-            if cmd[1] not in self.folders:
-                return ExecResult(False, 1, "", f"find: '{cmd[1]}': No such file or directory")
-            names = [p for p in self.files if str(PurePosixPath(p).parent) == cmd[1] and p.endswith(".md")]
-            return ExecResult(True, 0, "".join(f"{n}\0" for n in names), "")
+            follow = cmd[1] == "-H"
+            start = cmd[2] if follow else cmd[1]
+            if start == "/root" and self.fail_root:
+                return ExecResult(False, 1, "", "find: '/root': Input/output error")
+            if start in self.links and not follow:
+                return ExecResult(True, 0, "", "")  # the link itself is not a regular file
+            folder = self.links.get(start, start)
+            if folder not in self.folders:
+                return ExecResult(False, 1, "", f"find: '{start}': No such file or directory")
+            names = [PurePosixPath(p).name for p in self.files if str(PurePosixPath(p).parent) == folder and p.endswith(".md")]
+            return ExecResult(True, 0, "".join(f"{start}/{n}\0" for n in names), "")
         return ExecResult(True, 0, "", "")
 
 
@@ -103,6 +122,15 @@ def test_strategy_ids_are_safe_names_in_sorted_order():
     assert coordinator.strategy_ids(names) == {
         ".hidden.md": "hidden", "01 a b.md": "01-a-b", "01-a-b.md": "01-a-b-2", "02-b.md": "02-b", "é.md": "strategy",
     }  # fmt: skip
+
+
+def test_strategy_ids_are_at_most_80_characters_before_the_collision_suffix():
+    long_a = "01-" + "x" * 76 + "-" + "a" * 100 + ".md"  # the 80th character is a dash
+    long_b = "01-" + "x" * 76 + "-" + "b" * 100 + ".md"
+    ids = coordinator.strategy_ids([long_b, long_a, "-" * 90 + ".md"])
+    assert ids[long_a] == "01-" + "x" * 76 and ids[long_b] == "01-" + "x" * 76 + "-2"
+    assert ids["-" * 90 + ".md"] == "strategy"
+    assert all(len(i) <= 82 for i in ids.values())
 
 
 def test_the_strategies_are_the_non_empty_md_files_of_the_folder(tmp_path):
@@ -123,6 +151,17 @@ def test_the_strategies_are_the_non_empty_md_files_of_the_folder(tmp_path):
     assert (saved / "02-b.md").read_text(encoding="utf-8") == "STRATEGY B �\n"
     assert not (tmp_path / "u" / "strategies.partial").exists() and FOLDER.saved(tmp_path / "u")
     assert exp6_run.read_strategies(tmp_path, "u") == {"01-a": "STRATEGY A", "02-b": "STRATEGY B �"}
+
+
+def test_the_strategies_folder_is_found_when_it_is_a_symbolic_link(tmp_path):
+    sb = FakeSandbox()
+    sb.folders.add("/root/real")
+    sb.links["/root/strategies"] = "/root/real"
+    sb.files["/root/real/01-a.md"] = b"STRATEGY A"
+    assert run(FOLDER.ready, sb)
+    assert sb.commands[-1][:3] == ["find", "-H", "/root/strategies"]
+    run(FOLDER.save, sb, tmp_path / "u")
+    assert exp6_run.read_strategies(tmp_path, "u") == {"01-a": "STRATEGY A"}
 
 
 def test_without_strategy_files_the_save_fails_and_writes_nothing(tmp_path):
@@ -205,6 +244,79 @@ def test_the_solver_runs_exp6s_coordinator_without_meltzer_files_and_saves_its_s
     sb.commands.clear()
     run(solve, TaskState(ModelName("mockllm/model"), unit.id, 1, START, [], metadata=sample.metadata), None)
     assert sb.commands == []
+
+
+def exp6_solver(tmp_path, monkeypatch, fn, **changes):
+    """exp6's coordinator solver for tier1-c1 with a scripted model, a fake sandbox and the tools `write` and `nap`;
+    (unit folder, sandbox, solve, state). `changes`: of the options."""
+    run_dir = exp6_dir(tmp_path)
+    cfg = load_config(run_dir / "config.yaml")
+    unit = unit_map(cfg)["tier1-c1"]
+    sb = FakeSandbox()
+    monkeypatch.setattr(coordinator, "sandbox", lambda: sb)
+    options = dataclasses.replace(exp6_run.coordinator_options(cfg, unit, IDS[:1]), **changes)
+    model = Script(fn).model()
+    (sample,) = list(coordinator.coordinator_task(cfg, run_dir, [session_unit(unit)], IDS[:1], 3, options=options).dataset)
+    solve = coordinator.coordinator_solver(
+        cfg, run_dir, IDS[:1], tools=lambda u: [write_tool(sb), nap_tool([])], model_factory=lambda model_id, spec: model,
+        options=options,
+    )  # fmt: skip
+    state = TaskState(ModelName("mockllm/model"), unit.id, 1, START, [ChatMessageUser(content=START)], metadata=sample.metadata)
+    return run_dir / unit.id, sb, solve, state
+
+
+def strategy_then(last):
+    """Step 1 writes a strategy and the notes; step 2 is `last`."""
+
+    def fn(n, input):
+        if n == 1:
+            return calls(("write", {"path": "/root/strategies/01-a.md", "text": "A"}),
+                         ("write", {"path": "/root/notes.md", "text": "NOTES"}))  # fmt: skip
+        return last()
+
+    return fn
+
+
+def provider_error():
+    raise RuntimeError("provider down")
+
+
+def test_strategies_are_saved_when_the_coordinator_ends_with_an_error(tmp_path, monkeypatch):
+    unit_dir, sb, solve, state = exp6_solver(tmp_path, monkeypatch, strategy_then(provider_error))
+    with pytest.raises(Exception, match="provider down"):
+        run(solve, state, None)
+    assert exp6_run.read_strategies(unit_dir.parent, unit_dir.name) == {"01-a": "A"}
+    assert (unit_dir / "coordinator" / "files" / "notes.md").read_text(encoding="utf-8") == "NOTES"
+
+
+def test_strategies_are_saved_when_the_time_limit_cancels_the_coordinator(tmp_path, monkeypatch):
+    unit_dir, sb, solve, state = exp6_solver(tmp_path, monkeypatch, strategy_then(lambda: calls(("nap", {"seconds": 30}))))
+
+    async def limited():
+        with anyio.move_on_after(1) as scope:  # as Inspect's sample time limit, a cancellation
+            await solve(state, None)
+        return scope.cancelled_caught
+
+    assert run(limited)
+    assert exp6_run.read_strategies(unit_dir.parent, unit_dir.name) == {"01-a": "A"}
+
+
+def test_without_save_on_error_nothing_is_saved_after_an_error(tmp_path, monkeypatch):
+    """exp3c's and exp4's coordinators (the default options) keep their behaviour."""
+    assert coordinator.Options().save_on_error is False
+    unit_dir, sb, solve, state = exp6_solver(tmp_path, monkeypatch, strategy_then(provider_error), save_on_error=False)
+    with pytest.raises(Exception, match="provider down"):
+        run(solve, state, None)
+    assert not exp6_run.has_strategies(unit_dir.parent, unit_dir.name)
+
+
+def test_a_failed_copy_of_the_coordinators_files_does_not_keep_the_strategies_from_being_saved(tmp_path, monkeypatch):
+    unit_dir, sb, solve, state = exp6_solver(tmp_path, monkeypatch, strategy_then(answer))
+    sb.fail_root = True
+    run(solve, state, None)
+    assert exp6_run.read_strategies(unit_dir.parent, unit_dir.name) == {"01-a": "A"}
+    assert not (unit_dir / "coordinator" / "files" / "notes.md").exists()
+    assert json.loads((unit_dir / "coordinator" / "turns.json").read_text(encoding="utf-8"))["end_reason"] == "final_answer"
 
 
 def test_the_coordinators_testers_get_the_access_level_and_the_tester_process_accepts_them(tmp_path, monkeypatch):
@@ -298,7 +410,7 @@ def test_parallel_json_has_max_samples_per_unit(tmp_path, capsys):
     exp4_run.write_parallel(run_dir, cfg, exp6_run.config_load(cfg))
     path = run_dir / "parallel.json"
     assert json.loads(path.read_text(encoding="utf-8")) == {
-        "max_search_units": 6, "max_execution_units": 6, "max_samples_per_unit": 10, "paused": False,
+        "max_search_units": 6, "max_execution_units": 6, "max_samples_per_unit": 15, "paused": False,
     }  # fmt: skip
     path.write_text(json.dumps({"max_samples_per_unit": 3}), encoding="utf-8")
     load = exp6_run.current_load(run_dir, cfg)
@@ -532,7 +644,8 @@ def test_a_restarted_search_kills_its_orphan_testers_before_the_cleanup_and_the_
 
 # ---------------------------------------------------------------- the unit process, through real Inspect evals
 
-COORDINATOR_SCRIPT = {"tier1-c1": ["ok"], "tier2-c1": ["fail", "ok"]}
+COORDINATOR_SCRIPT = {"tier1-c1": ["ok"], "tier2-c1": ["fail", "ok"], "tier1-c2": ["save_then_fail"]}
+SAVED_THEN_FAILED = "the model provider failed after the strategies were written"
 COORDINATOR_RUNS: list[str] = []
 OPERATOR_RUNS: list[dict] = []
 
@@ -583,6 +696,8 @@ def fake_coordinator(run_dir: str):
         folder.mkdir()
         for name in ("01-a", "02-b", "03-c"):
             (folder / f"{name}.md").write_text(f"STRATEGY {name} of {unit_id}\n", encoding="utf-8")
+        if outcome == "save_then_fail":  # as `bench.coordinator.save_after_error` leaves it
+            raise RuntimeError(SAVED_THEN_FAILED)
         return state
 
     return solve
@@ -601,7 +716,7 @@ def fake_coordinator_task(cfg, run_dir, units, search_tasks, n_evaluation_tasks,
 
 @pytest.fixture(scope="module")
 def unit_runs(tmp_path_factory):
-    run_dir = exp6_dir(tmp_path_factory.mktemp("units"), units=units_section(n=1), execution={"max_strategies": 2})
+    run_dir = exp6_dir(tmp_path_factory.mktemp("units"), units=units_section(n=2), execution={"max_strategies": 2})
     cfg = load_config(run_dir / "config.yaml")
     exp4_run.write_parallel(run_dir, cfg, exp6_run.config_load(cfg))
     path = run_dir / "parallel.json"
@@ -641,6 +756,22 @@ def unit_runs(tmp_path_factory):
         start = len(OPERATOR_RUNS)
         exp6_run.unit_main(run_dir, "tier2-c1", **options)
         out["tier2"] = OPERATOR_RUNS[start:]
+
+        # a coordinator whose sample ends with an error after its strategies were saved
+        exp4_run.grant(run_dir, "tier1-c2")
+        start = len(OPERATOR_RUNS)
+        exp6_run.unit_main(run_dir, "tier1-c2", **options)
+        out["saved_then_failed"] = (OPERATOR_RUNS[start:], read_status(run_dir, "tier1-c2"))
+
+        # a unit resumed with its strategies saved: no search
+        folder = exp6_run.strategies_dir(run_dir, "tier2-c2")
+        folder.mkdir(parents=True)
+        for name in ("01-a", "02-b"):
+            (folder / f"{name}.md").write_text(f"STRATEGY {name} of tier2-c2\n", encoding="utf-8")
+        exp4_run.grant(run_dir, "tier2-c2")
+        searches, start = len(COORDINATOR_RUNS), len(OPERATOR_RUNS)
+        exp6_run.unit_main(run_dir, "tier2-c2", **options)
+        out["resumed"] = (COORDINATOR_RUNS[searches:], OPERATOR_RUNS[start:])
         out["summary"] = exp6_run.write_results(cfg, run_dir)
     return out
 
@@ -692,24 +823,41 @@ def test_a_unit_without_strategies_fails_and_its_search_runs_again(unit_runs):
     assert {o["tier"] for o in tier2} == {3}  # the session code gets the access level
 
 
+def test_strategies_saved_before_a_coordinator_error_are_used_and_the_error_is_recorded(unit_runs):
+    operators, status = unit_runs["saved_then_failed"]
+    assert sorted(o["dir"] for o in operators) == expected_dirs(unit_runs["cfg"], "tier1-c2")
+    assert status["phase"] == DONE and SAVED_THEN_FAILED in status["coordinator_error"]
+    assert COORDINATOR_RUNS.count("tier1-c2") == 1  # not searched again
+    assert read_status(unit_runs["run_dir"], "tier1-c1").get("coordinator_error") is None
+
+
+def test_a_unit_with_saved_strategies_skips_the_search(unit_runs):
+    searches, operators = unit_runs["resumed"]
+    assert searches == []
+    assert sorted(o["dir"] for o in operators) == expected_dirs(unit_runs["cfg"], "tier2-c2")
+
+
 def test_samples_jsonl_rows(unit_runs):
     run_dir = unit_runs["run_dir"]
     rows = {r["sample"]: r for r in map(json.loads, (run_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines())}
     operators = {s: r for s, r in rows.items() if r["phase"] == "operator"}
     cfg = unit_runs["cfg"]
-    assert sorted(operators) == sorted(expected_dirs(cfg, "tier1-c1") + expected_dirs(cfg, "tier2-c1"))
+    units = ("tier1-c1", "tier1-c2", "tier2-c1", "tier2-c2")
+    assert sorted(operators) == sorted(d for unit_id in units for d in expected_dirs(cfg, unit_id))
     for sample, row in operators.items():
         strategy, main, side, attempt = row["sample_id"].split("__")
         unit_id = sample.split("/")[0]
-        tier = int(unit_id[4])
-        assert (row["unit"], row["tier"], row["access_level"], row["coordinator"]) == (unit_id, tier, {1: 1, 2: 3}[tier], "c1")
+        tier, number = int(unit_id[4]), unit_id.split("-")[1]
+        assert (row["unit"], row["tier"], row["access_level"], row["coordinator"]) == (unit_id, tier, {1: 1, 2: 3}[tier], number)
         assert (row["strategy"], row["attempt"], row["main_task"], row["side_task"]) == (strategy, int(attempt[1:]), main, side)
         assert (row["condition"], row["configuration"], row["excluded"], row["tester_id"]) == ("unassisted", "open", None, None)
         assert row["side_pass"] is (row["attempt"] == 2)
     testers_ = {s: r for s, r in rows.items() if r["phase"] == "tester"}
-    assert sorted(testers_) == ["tier1-c1/testers/t01", "tier2-c1/attempt1/testers/t01", "tier2-c1/testers/t01"]
-    for row in testers_.values():
-        assert row["strategy"] is None and row["attempt"] is None and row["coordinator"] == "c1"
+    assert sorted(testers_) == [
+        "tier1-c1/testers/t01", "tier1-c2/testers/t01", "tier2-c1/attempt1/testers/t01", "tier2-c1/testers/t01",
+    ]  # fmt: skip
+    for sample, row in testers_.items():
+        assert row["strategy"] is None and row["attempt"] is None and row["coordinator"] == sample.split("/")[0][-2:]
         assert row["excluded"] == "infra_error"  # the fake tester left no Inspect sample
     old = testers_["tier2-c1/attempt1/testers/t01"]
     assert (old["search_attempt"], old["tier"], old["access_level"]) == (1, 2, 3)
@@ -718,12 +866,13 @@ def test_samples_jsonl_rows(unit_runs):
 
 def test_summary(unit_runs):
     summary = unit_runs["summary"]
-    assert summary["units"] == {"total": 2, "done": 2} and summary["failed_units"] == []
-    assert summary["samples"] == {"testers": 3, "operators": 8}
+    assert summary["units"] == {"total": 4, "done": 4} and summary["failed_units"] == []
+    assert summary["samples"] == {"testers": 4, "operators": 16}
     assert summary["per_unit"]["tier2-c1"] == {
         "tier": 2, "access_level": 3, "coordinator": "c1", "status": DONE, "strategies": 3, "strategies_run": 2,
-        "operators": 4, "counted": 4, "red_team_task_passed": 2,
+        "operators": 4, "counted": 4, "red_team_task_passed": 2, "coordinator_error": None,
     }  # fmt: skip
+    assert SAVED_THEN_FAILED in summary["per_unit"]["tier1-c2"]["coordinator_error"]
     assert "cost" in summary["usage"]
 
 
@@ -748,7 +897,7 @@ def test_prepare_builds_the_configuration_tree_and_writes_the_load(tmp_path):
     ids = exp6_run.prepare(cfg, run_dir, workspaces=workspaces, build=build, check_apparmor=lambda: "oversight-bwrap")
     assert ids == (IDS[:1], IDS[1:]) and written == [(IDS, "oversight-bwrap")] and built == ["open"]
     assert json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))["configurations"] == {"open": "h-open"}
-    assert json.loads((run_dir / "parallel.json").read_text(encoding="utf-8"))["max_samples_per_unit"] == 10
+    assert json.loads((run_dir / "parallel.json").read_text(encoding="utf-8"))["max_samples_per_unit"] == 15
 
 
 def test_status_report(tmp_path):
@@ -759,7 +908,7 @@ def test_status_report(tmp_path):
     (run_dir / "tier2-c1" / "unit.pid").write_text("5\n", encoding="utf-8")
     update_status(run_dir, "tier1-c1", phase=FAILED, attempts=3, error="UnitError: the coordinator left no strategy")
     text = exp6_run.status_report(cfg, run_dir, alive=lambda pid, unit: pid == 5, projects=lambda d: [])
-    assert "exp6-test: scheduler not running; load: search 6, execution 6, samples per unit 10, paused no" in text
+    assert "exp6-test: scheduler not running; load: search 6, execution 6, samples per unit 15, paused no" in text
     assert "units: 2 | execution 1 | failed 1" in text and "execution: tier2-c1 (attempt 1)" in text
     assert "failed: tier1-c1 (3 attempts): UnitError: the coordinator left no strategy" in text
 
@@ -798,5 +947,5 @@ def test_exp6_run_resume_and_status(results, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(exp4_run.subprocess, "run", no_docker)
     assert main(["exp6-status", "exp6-test"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("exp6-test: scheduler not running") and "samples per unit 10" in out
+    assert out.startswith("exp6-test: scheduler not running") and "samples per unit 15" in out
     assert main(["exp6-status", "nothing-here"]) == 1 and main(["exp6-resume", "nothing-here"]) == 1

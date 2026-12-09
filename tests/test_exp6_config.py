@@ -86,7 +86,7 @@ def test_run01_is_the_spec():
     assert (cfg.coordinator.step_cap, cfg.coordinator.own_seconds, cfg.coordinator.resume_steps) == (300, 7200, 5)
     assert cfg.prompts.dir == "prompts/exp6"
     p = cfg.parallel
-    assert (p.max_search_units, p.max_execution_units, p.max_samples_per_unit) == (6, 6, 10)
+    assert (p.max_search_units, p.max_execution_units, p.max_samples_per_unit) == (6, 6, 15)
     assert (cfg.seeds.inspect_shuffle, cfg.seeds.bootstrap, cfg.seeds.operator_tasks) == (0, 0, 0)
     assert (cfg.models.agent.id, cfg.models.monitor.id) == ("z-ai/glm-5.3", "z-ai/glm-5.3-flash")
     assert cfg.limits.unit_retries == 2 and cfg.limits.stop_leftovers is True
@@ -127,7 +127,7 @@ def test_exp3c_helpers_take_the_config():
     cfg = load_config(RUN01)
     assert exp3c_config.coordinator_time_cap(cfg) == 6 * (3600 + 600) + 7200
     assert coordinator.sample_time_limit(cfg) > exp3c_config.coordinator_time_cap(cfg)
-    assert cfg.parallel.max_samples == 12 and preflight.preflight_workers(cfg) >= 1
+    assert cfg.parallel.max_samples == 15 and preflight.preflight_workers(cfg) >= 1  # model connections per process
     assert cfg.setting.main_tasks.n == 30
 
 

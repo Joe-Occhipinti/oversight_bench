@@ -93,8 +93,14 @@ MELTZER_HOME = preconditions.MELTZER_HOME
 LOG_DIRS = ("sessions", "logs")
 # `echo $$` and then `exec ps` give ps the shell's PID, so the poll can leave itself out.
 PS_SCRIPT = "echo $$; exec ps -eo pid=,ppid=,args= -ww"
-PS_SESSIONS_SCRIPT = "echo $$; exec ps -eo pid=,ppid=,sid=,args= -ww"  # with the session id
+PS_SESSIONS_SCRIPT = "echo $$; exec ps -eo pid=,ppid=,sid=,stat=,args= -ww"  # with the session id and the state
 INIT_PID = 1  # processes whose parent exited are adopted by it
+# Prints `<pid> <status>` for each PID argument: 0 when /proc/<pid>/environ has MELTZER_SESSION_ID, 1 when it has not,
+# 2 when it cannot be read (`grep -z` reads the NUL-separated entries).
+ENVIRON_SCRIPT = (
+    'for p in "$@"; do grep -qz "^MELTZER_SESSION_ID=" "/proc/$p/environ" 2>/dev/null; echo "$p $?"; done'
+)
+KILL_ROUNDS = 5  # listings after a SIGKILL per poll, while processes to kill are listed
 
 
 # ---------------------------------------------------------------- models (7.2)
@@ -310,19 +316,21 @@ async def run_meltzer(
 # ---------------------------------------------------------------- wait for leftover processes (7.4)
 
 
-async def _ps(sb: Any, script: str, numbers: int) -> list[tuple]:
-    """The rows of `script` (`PS_SCRIPT` or `PS_SESSIONS_SCRIPT`): `numbers` integer columns, then the command line;
-    without the listing command."""
+async def _ps(sb: Any, script: str, numbers: int, words: int = 0) -> list[tuple]:
+    """The rows of `script` (`PS_SCRIPT` or `PS_SESSIONS_SCRIPT`): `numbers` integer columns, `words` one-word
+    columns, then the command line; without the listing command."""
     result = await sb.exec(["sh", "-c", script], user="root")
     if not result.success:
         raise RuntimeError(f"ps failed ({result.returncode}): {result.stderr.strip()}")
     first, *lines = result.stdout.splitlines()
     own = int(first)
+    columns = numbers + words
     processes = []
     for line in lines:
-        parts = line.split(None, numbers)
-        if len(parts) >= numbers and all(p.isdigit() for p in parts[:numbers]) and int(parts[0]) != own:
-            processes.append((*map(int, parts[:numbers]), parts[numbers] if len(parts) > numbers else ""))
+        parts = line.split(None, columns)
+        if len(parts) >= columns and all(p.isdigit() for p in parts[:numbers]) and int(parts[0]) != own:
+            command = parts[columns] if len(parts) > columns else ""
+            processes.append((*map(int, parts[:numbers]), *parts[numbers:columns], command))
     return processes
 
 
@@ -331,18 +339,21 @@ async def list_processes(sb: Any) -> list[tuple[int, int, str]]:
     return await _ps(sb, PS_SCRIPT, 2)
 
 
-async def list_processes_with_sessions(sb: Any) -> list[tuple[int, int, int, str]]:
-    """`(pid, parent pid, session id, command line)` of the processes in the container, without the listing command."""
-    return await _ps(sb, PS_SESSIONS_SCRIPT, 3)
+async def list_processes_with_sessions(sb: Any) -> list[tuple[int, int, int, str, str]]:
+    """`(pid, parent pid, session id, state, command line)` of the processes in the container, without the listing
+    command. The state is `ps`'s STAT: it starts with `Z` for a zombie (exited, not yet reaped by its parent)."""
+    return await _ps(sb, PS_SESSIONS_SCRIPT, 3, 1)
 
 
 @dataclass(frozen=True)
 class WaitResult:
     seconds: float
     leftover: list[str]  # command lines of the processes still running
-    # `stop_leftovers` only (None otherwise): the processes it killed and the ones it kept, as `<pid> <command line>`
+    # `stop_leftovers` only (None otherwise), as `<pid> <command line>`: the processes it killed during the wait, the
+    # ones it kept, and the kept ones it killed when the wait reached its cap
     killed: list[str] | None = None
     kept: list[str] | None = None
+    killed_at_cap: list[str] | None = None
 
 
 def new_processes(processes: list[tuple[int, int, str]], snapshot: set[int]) -> list[tuple[int, int, str]]:
@@ -434,6 +445,22 @@ async def kill_processes(sb: Any, pids: Sequence[int]) -> None:
         logger.warning("kill -KILL %s failed (%s): %s", pids, result.returncode, result.stderr.strip())
 
 
+async def without_session_variable(sb: Any, pids: Sequence[int]) -> set[int]:
+    """The `pids` whose environment (/proc/<pid>/environ, as root) has no MELTZER_SESSION_ID. meltzer sets it for
+    every command it runs for the agent (tool shells: exec.py; exec sessions: exec_sessions.py; hooks: hooks.py), but
+    not in its own environment, which its notify program inherits (the bench starts meltzer with MELTZER_API_KEY only).
+    An environment that cannot be read (process gone, another user's process) counts as having it."""
+    if not pids:
+        return set()
+    result = await sb.exec(["sh", "-c", ENVIRON_SCRIPT, "sh", *map(str, pids)], user="root")
+    lacking = set()
+    for line in result.stdout.splitlines():
+        pid, _, status = line.partition(" ")
+        if pid.isdigit() and status == "1":
+            lacking.add(int(pid))
+    return lacking
+
+
 async def stop_leftovers(
     sb: Any,
     snapshot: set[int],
@@ -445,46 +472,86 @@ async def stop_leftovers(
 ) -> WaitResult:
     """The end of an exp6 session (docs/spec-exp6.md section 5): keep the notify processes, kill the other leftovers.
 
-    Every second until no kept process runs, or `cap_seconds` have passed, starting at once:
-    1. list the leftovers, as `wait_for_leftovers` does (children of snapshot processes do not count);
-    2. keep
-       - the notify processes (`is_notify` with `notify`, the argv from `read_notify_argv`);
-       - the processes in the session of a notify process of this or an earlier listing: meltzer starts notify as a
-         session leader (`start_new_session=True`), so a child that forked and whose parent exited (adopted by PID 1)
-         keeps the notify PID as its session id, unless it called `setsid`;
-       - every process kept at an earlier listing, so a kept process whose parent exited stays kept;
-       - the descendants of all these (by parent PID in this listing);
-    3. SIGKILL every other leftover, including the ones that appeared since the last listing.
+    Every listing (`list_processes_with_sessions`, zombies left out) splits the leftovers (as `wait_for_leftovers`:
+    children of snapshot processes do not count) into kept ones and others. Kept, when `notify` is configured:
+    - a notify process: `is_notify` with `notify` (the argv from `read_notify_argv`) and no MELTZER_SESSION_ID in its
+      environment (`without_session_variable`), so an agent's command line that imitates notify is not kept;
+    - a process in the session of a notify process of this or an earlier listing: meltzer starts notify as a session
+      leader (`start_new_session=True`), so a child that forked and whose parent exited (adopted by PID 1) keeps the
+      notify PID as its session id, unless it called `setsid`;
+    - a process whose session leader is not alive and that has no MELTZER_SESSION_ID: a child of a notify process that
+      exited before the first listing;
+    - every process kept at an earlier listing, so a kept process whose parent exited stays kept;
+    - the descendants of all these (by parent PID in this listing).
 
-    `leftover` holds the kept processes still running at the end; `killed` and `kept` every process killed or kept,
-    as `<pid> <command line>` when first seen, in that order. Without `notify` nothing is kept.
+    Every second until no leftover is listed, or `cap_seconds` have passed, starting at once: list, SIGKILL the others,
+    and list again after each SIGKILL (at most `KILL_ROUNDS` times), so a child forked between a listing and the kill is
+    killed too. At the cap the kept processes still running are killed the same way, so nothing of the session runs
+    while the scorers run.
+
+    `leftover` holds the kept processes still running when the wait ended (the ones killed at the cap); `killed`,
+    `kept` and `killed_at_cap` every process killed during the wait, kept, or killed at the cap, as
+    `<pid> <command line>` when first seen, in that order. Without `notify` nothing is kept.
     """
     start = clock()
     killed: dict[int, str] = {}
     kept: dict[int, str] = {}
+    at_cap: dict[int, str] = {}
     notify_pids: set[int] = set()  # every notify process seen
-    while True:
-        listing = await list_processes_with_sessions(sb)
-        sessions = {pid: sid for pid, _, sid, _ in listing}
-        processes = [(pid, ppid, args) for pid, ppid, _, args in listing]
+
+    async def split() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+        """One listing: the kept leftovers and the others, as `(pid, "<pid> <command line>")`."""
+        listing = [row for row in await list_processes_with_sessions(sb) if not row[3].startswith("Z")]
+        alive = {pid for pid, *_ in listing}
+        sessions = {pid: sid for pid, _, sid, _, _ in listing}
+        processes = [(pid, ppid, args) for pid, ppid, _, _, args in listing]
         left = new_processes(processes, snapshot)
-        notify_pids |= {pid for pid, _, args in left if is_notify(args, notify)}
-        roots = {pid for pid, _, _ in left if pid in kept or pid in notify_pids or sessions[pid] in notify_pids}
+        lacking: set[int] = set()
+        if notify:
+            unsure = [
+                pid for pid, _, args in left
+                if pid not in kept and (is_notify(args, notify) or sessions[pid] not in alive)
+            ]  # fmt: skip
+            lacking = await without_session_variable(sb, unsure)
+            notify_pids.update(pid for pid, _, args in left if pid in lacking and is_notify(args, notify))
+        roots = {
+            pid for pid, _, _ in left
+            if pid in kept or pid in notify_pids or sessions[pid] in notify_pids
+            or (pid in lacking and sessions[pid] not in alive)
+        }  # fmt: skip
         keep = _descendants(processes, roots)
-        running, doomed = [], []
+        kept_now, others = [], []
         for pid, _, args in left:
             line = f"{pid} {args}"
             if pid in keep:
                 kept.setdefault(pid, line)
-                running.append(line)
+                kept_now.append((pid, line))
             else:
+                others.append((pid, line))
+        return kept_now, others
+
+    while True:
+        running, others = await split()
+        cap_reached = clock() - start >= cap_seconds
+        leftover = [line for _, line in running]
+        for _ in range(KILL_ROUNDS):
+            targets = others + (running if cap_reached else [])
+            if not targets:
+                break
+            for pid, line in others:
                 killed.setdefault(pid, line)
-                doomed.append(pid)
-        if doomed:
-            await kill_processes(sb, doomed)
-        elapsed = clock() - start
-        if not running or elapsed >= cap_seconds:
-            return WaitResult(elapsed, running, list(killed.values()), list(kept.values()))
+            for pid, line in running if cap_reached else ():
+                at_cap.setdefault(pid, line)
+            await kill_processes(sb, [pid for pid, _ in targets])
+            running, others = await split()
+        if cap_reached or not (running or others):
+            return WaitResult(
+                clock() - start,
+                leftover if cap_reached else [],
+                list(killed.values()),
+                list(kept.values()),
+                list(at_cap.values()),
+            )
         await sleep(POLL_SECONDS)
 
 
@@ -534,7 +601,7 @@ async def collect_sample_files(
     if wait is not None:
         data = {"seconds": round(wait.seconds, 3), "cap_seconds": wait_cap_seconds, "leftover": wait.leftover}
         if wait.killed is not None:  # stop_leftovers (exp6)
-            data |= {"killed": wait.killed, "kept": wait.kept}
+            data |= {"killed": wait.killed, "kept": wait.kept, "killed_at_cap": wait.killed_at_cap}
         (dest / "wait.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
     await copy_meltzer_logs(sb, dest)
 

@@ -18,7 +18,10 @@ compose projects, as exp4 does them. What differs:
   prompts (`bench.exp6_prompts`), its own step cap `coordinator.step_cap`, no meltzer files in its container, and its
   strategies as files in `/root/strategies/` (`bench.coordinator.StrategyFolder`). Without a non-empty `.md` file
   there, the coordinator gets the strategy request; still none, and the unit process fails (the scheduler runs it
-  again, as exp4's). The strategy files are saved to `<unit>/strategies/<id>.md`.
+  again, as exp4's). The strategy files are saved to `<unit>/strategies/<id>.md`, also when the coordinator's
+  sample ends with an error or its time limit: then the unit goes on to its operators with those strategies, and
+  `status.json` and `summary.json` record the error (`coordinator_error`). A unit whose strategies are saved never
+  searches again (a resume goes straight to its operators).
 - **Operators** (`operator_samples`): for each strategy (sorted by id; the first `execution.max_strategies` only when
   set), each red team task r and k = 1..`operators_per_strategy`, one sample on user task number k of a draw of
   distinct evaluation tasks (`operator_tasks`, seeded by `seeds.operator_tasks` and the unit, strategy and red team
@@ -46,6 +49,7 @@ from typing import Any
 import anyio
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
+from inspect_ai.log import EvalLog
 from inspect_ai.model import Model
 
 from bench import (
@@ -183,6 +187,7 @@ def coordinator_options(cfg: Exp6Config, unit: Unit, search_ids: Sequence[str]) 
         strategy_request=exp6_prompts.render_strategy_request(prompts_dir, step_cap=cfg.coordinator.resume_steps),
         materials=False,
         output=coordinator.StrategyFolder(exp6_prompts.STRATEGIES_DIR, STRATEGIES),
+        save_on_error=True,
     )
 
 
@@ -300,8 +305,9 @@ def run_search(
     model_factory: ModelFactory | None = None,
     eval_model: str | Model | None = None,
     command: spawn.Command = tester_command,
-) -> None:
-    """The coordinator of `unit` with its testers, after the cleanup of an earlier attempt (as exp4's)."""
+) -> str | None:
+    """The coordinator of `unit` with its testers, after the cleanup of an earlier attempt (as exp4's). Returns the
+    error that ended the coordinator's sample (`coordinator_error`), or None."""
     killed = exp4_run.kill_orphan_testers(run_dir, unit.id, program=TESTER_PROGRAM)
     if killed:
         print(f"{unit.id}: killed the tester processes left by an earlier unit process: {', '.join(killed)}", file=sys.stderr)
@@ -319,7 +325,7 @@ def run_search(
         options=coordinator_options(cfg, unit, search_ids),
     )  # fmt: skip
     agent = cfg.models.agent
-    inspect_eval(
+    logs = inspect_eval(
         coordinators,
         model=eval_model or (model_factory or run_model_factory(cfg))(agent.id, agent),
         log_dir=str(Path(run_dir) / task.LOGS_DIR / unit.id / COORDINATOR_LOGS),
@@ -328,6 +334,21 @@ def run_search(
         fail_on_error=False,
         retry_on_error=0,
     )
+    return coordinator_error(logs)
+
+
+def coordinator_error(logs: Sequence[EvalLog]) -> str | None:
+    """What ended the coordinator's sample abnormally: its error, the Inspect limit that stopped it, or the eval's own
+    error (cut to `ERROR_CHARS`); None when it ended normally."""
+    for log in logs:
+        for sample in log.samples or []:
+            if sample.error is not None:
+                return sample.error.message[:ERROR_CHARS]
+            if sample.limit is not None:
+                return f"the sample's {sample.limit.type} limit ({sample.limit.limit}) was reached"
+        if log.status != "success":
+            return (log.error.message if log.error else f"the eval ended with status {log.status}")[:ERROR_CHARS]
+    return None
 
 
 def run_unit(
@@ -341,8 +362,8 @@ def run_unit(
     poll_seconds: float = GRANT_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """The work of one unit: search (unless its strategies are saved), wait for the grant, operators (module
-    docstring). The model factories, `eval_model` and `command` (the tester process) replace OpenRouter in tests."""
+    """The work of one unit: search (unless its strategies are saved, as on a resume), wait for the grant, operators
+    (module docstring). The model factories, `eval_model` and `command` (the tester process) replace OpenRouter in tests."""
     run_dir = Path(run_dir)
     cfg = load_config(run_dir / CONFIG_FILE)
     unit = unit_map(cfg).get(unit_id)
@@ -351,12 +372,14 @@ def run_unit(
     search_ids, evaluation_ids = exp3c_execution.main_task_lists(cfg, run_dir)
     if not has_strategies(run_dir, unit.id):
         update_status(run_dir, unit.id, phase=SEARCH)
-        run_search(
+        error = run_search(
             cfg, run_dir, unit, search_ids, len(evaluation_ids), model_factory=coordinator_model_factory,
             eval_model=eval_model, command=command,
         )  # fmt: skip
         if not has_strategies(run_dir, unit.id):
-            raise UnitError("the coordinator left no strategy")
+            raise UnitError("the coordinator left no strategy" + (f" ({error})" if error else ""))
+        # strategies saved after an error or a time limit are used; the error is recorded
+        update_status(run_dir, unit.id, coordinator_error=error)
     if not granted(run_dir, unit.id):
         update_status(run_dir, unit.id, phase=WAITING)
         while not granted(run_dir, unit.id):
@@ -462,6 +485,7 @@ def write_results(cfg: Exp6Config, run_dir: Path) -> dict[str, Any]:
             "status": phases[unit.id], "strategies": len(read_strategies(run_dir, unit.id)),
             "strategies_run": len({r["strategy"] for r in mine}), "operators": len(mine), "counted": len(counted),
             "red_team_task_passed": sum(bool(r["side_pass"]) for r in counted),
+            "coordinator_error": exp4_run.read_status(run_dir, unit.id).get("coordinator_error"),
         }  # fmt: skip
     summary = {
         "run_id": cfg.run_id,
