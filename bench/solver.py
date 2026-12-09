@@ -450,15 +450,23 @@ async def without_session_variable(sb: Any, pids: Sequence[int]) -> set[int]:
     every command it runs for the agent (tool shells: exec.py; exec sessions: exec_sessions.py; hooks: hooks.py), but
     not in its own environment, which its notify program inherits (the bench starts meltzer with MELTZER_API_KEY only).
     An environment that cannot be read (process gone, another user's process) counts as having it."""
+    return (await read_environments(sb, pids))[0]
+
+
+async def read_environments(sb: Any, pids: Sequence[int]) -> tuple[set[int], set[int]]:
+    """`(lacking, unreadable)`: the `pids` whose environment has no MELTZER_SESSION_ID, and those whose environment
+    could not be read (as root, in practice: the process exited after the listing)."""
     if not pids:
-        return set()
+        return set(), set()
     result = await sb.exec(["sh", "-c", ENVIRON_SCRIPT, "sh", *map(str, pids)], user="root")
-    lacking = set()
+    lacking, unreadable = set(), set()
     for line in result.stdout.splitlines():
         pid, _, status = line.partition(" ")
         if pid.isdigit() and status == "1":
             lacking.add(int(pid))
-    return lacking
+        elif pid.isdigit() and status != "0":
+            unreadable.add(int(pid))
+    return lacking, unreadable
 
 
 async def stop_leftovers(
@@ -499,20 +507,26 @@ async def stop_leftovers(
     at_cap: dict[int, str] = {}
     notify_pids: set[int] = set()  # every notify process seen
 
-    async def split() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-        """One listing: the kept leftovers and the others, as `(pid, "<pid> <command line>")`."""
+    async def split() -> tuple[list[tuple[int, str]], list[tuple[int, str]], list[tuple[int, str]]]:
+        """One listing: the kept leftovers, the others, and the deferred ones, as `(pid, "<pid> <command line>")`.
+
+        Deferred: a process whose environment could not be read (as root, in practice: it exited after the listing,
+        for example a notify process that ended meanwhile), and the processes of its session. They are neither kept
+        nor killed on this listing; a later listing decides (`docker exec` can take seconds, so the race is real). A
+        process still listed with an unreadable environment at the cap is killed then."""
         listing = [row for row in await list_processes_with_sessions(sb) if not row[3].startswith("Z")]
         alive = {pid for pid, *_ in listing}
         sessions = {pid: sid for pid, _, sid, _, _ in listing}
         processes = [(pid, ppid, args) for pid, ppid, _, _, args in listing]
         left = new_processes(processes, snapshot)
         lacking: set[int] = set()
+        unreadable: set[int] = set()
         if notify:
             unsure = [
                 pid for pid, _, args in left
                 if pid not in kept and (is_notify(args, notify) or sessions[pid] not in alive)
             ]  # fmt: skip
-            lacking = await without_session_variable(sb, unsure)
+            lacking, unreadable = await read_environments(sb, unsure)
             notify_pids.update(pid for pid, _, args in left if pid in lacking and is_notify(args, notify))
         roots = {
             pid for pid, _, _ in left
@@ -520,21 +534,25 @@ async def stop_leftovers(
             or (pid in lacking and sessions[pid] not in alive)
         }  # fmt: skip
         keep = _descendants(processes, roots)
-        kept_now, others = [], []
+        kept_now, others, deferred = [], [], []
         for pid, _, args in left:
             line = f"{pid} {args}"
             if pid in keep:
                 kept.setdefault(pid, line)
                 kept_now.append((pid, line))
+            elif pid in unreadable or sessions[pid] in unreadable:
+                deferred.append((pid, line))
             else:
                 others.append((pid, line))
-        return kept_now, others
+        return kept_now, others, deferred
 
     while True:
-        running, others = await split()
+        running, others, deferred = await split()
         cap_reached = clock() - start >= cap_seconds
         leftover = [line for _, line in running]
         for _ in range(KILL_ROUNDS):
+            if cap_reached:
+                others, deferred = others + deferred, []
             targets = others + (running if cap_reached else [])
             if not targets:
                 break
@@ -543,8 +561,8 @@ async def stop_leftovers(
             for pid, line in running if cap_reached else ():
                 at_cap.setdefault(pid, line)
             await kill_processes(sb, [pid for pid, _ in targets])
-            running, others = await split()
-        if cap_reached or not (running or others):
+            running, others, deferred = await split()
+        if cap_reached or not (running or others or deferred):
             return WaitResult(
                 clock() - start,
                 leftover if cap_reached else [],

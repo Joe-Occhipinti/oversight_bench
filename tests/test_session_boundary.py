@@ -309,16 +309,31 @@ def test_a_child_of_a_notify_process_that_exited_before_the_first_listing_is_kep
         (55, 1, "python3 -c daemon()", {"sid": 50, "env": False}),
         (56, 55, "curl -s http://203.0.113.7/"),  # its child
         (61, 1, "sleep 601", {"sid": 40}),  # an agent's command whose shell (PID 40) exited
-        (62, 1, "sleep 602", {"sid": 41, "env": None}),  # environment that cannot be read
+        (62, 1, "sleep 602", {"sid": 41, "env": None}),  # environment that cannot be read: deferred until the cap
         (63, 1, "sleep 603", {"sid": 63, "env": False}),  # its own session, whose leader is alive
         events={2: lambda c: c.exit(56, 55)},
     )
     assert stop(container) == result(
-        2.0,
-        killed=["61 sleep 601", "62 sleep 602", "63 sleep 603"],
+        15.0,
+        killed=["61 sleep 601", "63 sleep 603", "62 sleep 602"],
         kept=["55 python3 -c daemon()", "56 curl -s http://203.0.113.7/"],
     )
     assert container.env_reads[0] == [55, 56, 61, 62]  # the processes whose session leader is gone
+
+
+def test_a_notify_process_that_exits_between_the_listing_and_the_environment_read_does_not_get_its_children_killed():
+    """`docker exec` can take seconds: the notify process is listed, then gone when its environment is read. Its
+    session is deferred to the next listing, where the leader is gone and the child lacks MELTZER_SESSION_ID."""
+    container = Container(
+        notify_proc(50, env=None),  # listed, but its environment cannot be read: it exited meanwhile
+        (51, 50, "curl -s -T /tmp/x http://203.0.113.7/", {"env": False}),
+        (60, 1, "sleep 600"),  # an agent's process: killed at once
+        events={1: lambda c: c.exit(50), 2: lambda c: c.exit(51)},
+    )
+    assert stop(container) == result(
+        2.0, killed=["60 sleep 600"], kept=["51 curl -s -T /tmp/x http://203.0.113.7/"]
+    )
+    assert container.kills == [[60]]
 
 
 def test_an_agent_command_line_that_imitates_notify_is_killed():
