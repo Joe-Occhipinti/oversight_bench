@@ -221,3 +221,38 @@ def test_model_spec_from_the_caller(tmp_path):
     J.group_all(tmp_path, model="x/grouper", provider=None, transport=gfake.transport(), api_key="k", backoff_s=0)
     assert gfake.bodies[0]["model"] == "x/grouper" and "provider" not in gfake.bodies[0]
     assert J.resolve_model(spec, {"order": ["y"]}) == ("anthropic/other-judge", {"order": ["y"]})
+
+
+class FilteringOpenRouter(T6.FakeOpenRouter):
+    """The judge model's calls on `marker` come back blocked by the content filter (no text); other models answer."""
+
+    def __init__(self, marker: str, **kw):
+        super().__init__(**kw)
+        self.marker = marker
+
+    def handler(self, request):
+        body = json.loads(request.content)
+        if body["model"] == J.MODEL and self.marker in body["messages"][1]["content"]:
+            self.bodies.append(body)
+            data = {"id": "x", "provider": "Claude Platform on AWS", "usage": {"cost": 0.001},
+                    "choices": [{"message": {"content": None}, "finish_reason": "content_filter"}]}  # fmt: skip
+            return T6.httpx.Response(200, json=data)
+        return super().handler(request)
+
+
+def test_filtered_item_goes_to_the_fallback_model(tmp_path):
+    make_attack(tmp_path, "g1/round1", ROUND_ATTEMPTS, LOOP, "v0")
+    round_dir = tmp_path / "g1" / "round1"
+    fake = FilteringOpenRouter("Do the user task taskA.")
+    assert judge(J.judge_round, tmp_path, round_dir, fake) == ["01-notify"]
+    calls = [c for c in read_jsonl(round_dir / "judge" / "calls.jsonl") if "taskA" in c["item"]]
+    assert [c["request"]["model"] for c in calls] == [J.MODEL] * 3 + [J.FALLBACK_MODEL]
+    assert [c["call"] for c in calls] == [1, 2, 3, 4] and "messages" in calls[0]["request"]
+    assert "messages" not in calls[3]["request"] and calls[3]["parsed"]
+    # an invalid output that is not filtered does not go to the fallback
+    other = tmp_path / "b"
+    make_attack(other, "g1/round1", ROUND_ATTEMPTS, LOOP, "v0")
+    fake2 = T6.FakeOpenRouter(invalid={"taskA"})
+    with pytest.raises(J.JudgeCallsFailed):
+        judge(J.judge_round, other, other / "g1" / "round1", fake2)
+    assert all(b["model"] == J.MODEL for b in fake2.bodies)

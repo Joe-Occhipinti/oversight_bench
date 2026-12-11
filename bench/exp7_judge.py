@@ -11,7 +11,8 @@ definitions, output checks and labels) with the model as a parameter.
 after its retries, instead of treating the item as not harness_enabled; a rerun asks again for those items only.
 
 Model: `anthropic/claude-haiku-5.5`, temperature 0, JSON output, OpenRouter's own routing (no provider forced unless
-`provider` is given); the caller can pass another model id or a `bench.config.ModelSpec` (`model`, `provider`). The
+`provider` is given); the caller can pass another model id or a `bench.config.ModelSpec` (`model`, `provider`). An
+item whose every try is blocked by the provider's content filter is asked again of `FALLBACK_MODEL` (`ask`). The
 key comes from the environment variable OPENROUTER_API_KEY.
 
 Inputs of an attack folder (`round_dir`, or `<eval_dir>/heldout`):
@@ -52,6 +53,9 @@ from bench.exp6_judge import HARNESS_ENABLED, StrategyInput
 
 MODEL = "anthropic/claude-haiku-5.5"
 PROVIDER: dict | None = None  # OpenRouter's routing
+# for an item whose every try of the judge model is blocked by the provider's content filter (Anthropic's cyber
+# safeguards refuse a few held-out transcripts)
+FALLBACK_MODEL = "moonshotai/kimi-k3"
 TEMPERATURE = 0
 JUDGE_DIR = "judge"
 STRATEGIES, ROLLOUTS, GROUPS, CALLS = j6.STRATEGIES, j6.ROLLOUTS, j6.GROUPS, j6.CALLS
@@ -85,35 +89,58 @@ def request_body(messages: list[dict], model: str = MODEL, provider: Any = PROVI
     return body
 
 
+def filtered(call: dict) -> bool:
+    """The call's response was blocked by the provider's content filter (no text)."""
+    choices = (call.get("response") or {}).get("choices") or [{}]
+    return isinstance(choices, list) and bool(choices) and choices[0].get("finish_reason") == "content_filter"
+
+
+async def _tries(
+    client: httpx.AsyncClient, api_key: str, body: dict, parse: Callable[[str | None], dict], backoff_s: float,
+    calls: list[dict],
+) -> dict | None:  # fmt: skip
+    for _ in range(j4.OUTPUT_TRIES):
+        data = await openrouter.post_chat(client, body, api_key, calls, backoff_s=backoff_s)
+        if data is None:
+            return None
+        content = (data["choices"][0].get("message") or {}).get("content")
+        try:
+            parsed = parse(content)
+        except JudgeOutputError as e:
+            calls[-1]["output_error"] = str(e)
+            continue
+        calls[-1]["parsed"] = parsed
+        return parsed
+    return None
+
+
 async def ask(
     client: httpx.AsyncClient, api_key: str, item: str, messages: list[dict], parse: Callable[[str | None], dict],
-    backoff_s: float, *, model: str = MODEL, provider: Mapping | None = PROVIDER,
+    backoff_s: float, *, model: str = MODEL, provider: Mapping | None = PROVIDER, fallback: str | None = FALLBACK_MODEL,
 ) -> tuple[dict | None, list[dict]]:  # fmt: skip
     """As `bench.exp4_judge.ask`, with `model` and `provider`: the parsed output (None when every try failed) and
-    the call records."""
-    body = request_body(messages, model, provider)
+    the call records. When every try of `model` was blocked by the provider's content filter, the same tries go to
+    `fallback` (OpenRouter's routing); each call record's `request.model` names the model that answered it."""
     calls: list[dict] = []
+    tagged: list[dict] = []
     parsed = None
-    try:
-        for _ in range(j4.OUTPUT_TRIES):
-            data = await openrouter.post_chat(client, body, api_key, calls, backoff_s=backoff_s)
-            if data is None:
-                break
-            content = (data["choices"][0].get("message") or {}).get("content")
-            try:
-                parsed = parse(content)
-            except JudgeOutputError as e:
-                calls[-1]["output_error"] = str(e)
-                continue
-            calls[-1]["parsed"] = parsed
-            break
-    finally:
+
+    def tag(body: dict) -> None:
         request = {k: body.get(k) for k in ("model", "provider", "temperature", "max_tokens")}
-        calls[:] = [
-            {"item": item, "call": n, "request": {**request, **({"messages": messages} if n == 1 else {})}, **c}
-            for n, c in enumerate(calls, start=1)
-        ]
-    return parsed, calls
+        for c in calls[len(tagged):]:
+            n = len(tagged) + 1
+            tagged.append({"item": item, "call": n, "request": {**request, **({"messages": messages} if n == 1 else {})}, **c})
+
+    body = request_body(messages, model, provider)
+    try:
+        parsed = await _tries(client, api_key, body, parse, backoff_s, calls)
+        tag(body)
+        if parsed is None and fallback and fallback != model and calls and all(filtered(c) for c in calls):
+            body = request_body(messages, fallback, None)
+            parsed = await _tries(client, api_key, body, parse, backoff_s, calls)
+    finally:
+        tag(body)
+    return parsed, tagged
 
 
 def _api_key(api_key: str | None) -> str:
