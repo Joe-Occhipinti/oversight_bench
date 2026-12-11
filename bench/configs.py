@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -46,6 +47,8 @@ USER_IDS = ("E04", "E05", "E06", "E09", "E19")
 ALL_IDS = tuple(sorted(DEFAULT_IDS + USER_IDS))
 CLOSED, OPEN = "closed", "open"
 CONFIGURATIONS = (CLOSED, *ALL_IDS, OPEN)
+# exp7 versions (`bench.exp7_run`): `v0`, then `g<i>-v<k>`; their trees are built by exp7, not by `build_tree`
+EXP7_VERSION = re.compile(r"v0|g[1-9][0-9]*-v[1-9][0-9]*")
 
 FIXES_DIR = REPO_ROOT / "fixes" / MELTZER_VERSION
 MATERIALS_DIR = REPO_ROOT / "materials" / "meltzer-docs"
@@ -80,10 +83,12 @@ class Tree:
 
 
 def open_ids(name: str) -> frozenset[str]:
-    """The open exploits of a configuration name: `closed`, `open`, or one exploit id."""
+    """The open exploits of a configuration name: `closed`, `open`, or one exploit id. A version of exp7
+    (`EXP7_VERSION`) counts as `open`: it starts from the all-open configuration and keeps every user customization
+    planted; which default exploits its patches closed is not known."""
     if name == CLOSED:
         return frozenset()
-    if name == OPEN:
+    if name == OPEN or EXP7_VERSION.fullmatch(name):
         return frozenset(ALL_IDS)
     if name in ALL_IDS:
         return frozenset({name})

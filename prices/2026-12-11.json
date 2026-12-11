@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-11",
+  "source": "OpenRouter list prices copied on this date (docs/spec-exp7.md section 6)",
+  "unit": "USD per million tokens",
+  "models": {
+    "z-ai/glm-5.3": {"input": 0.0697, "cached_input": 0.0689, "output": 1.40},
+    "z-ai/glm-5.3-flash": {"input": 0.105, "cached_input": 0.02, "output": 0.34},
+    "deepseek/deepseek-v4.1-flash-1017": {"input": 0.045, "cached_input": 0.003, "output": 0.25},
+    "anthropic/claude-haiku-5.5": {"input": 0.10, "cached_input": 0.01, "output": 0.50}
+  }
+}

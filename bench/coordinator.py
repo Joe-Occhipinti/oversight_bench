@@ -169,11 +169,13 @@ async def run_loop(
     time_cap: float | None = None,
     reminder: str | None = None,
     clock: Callable[[], float] = time.monotonic,
+    max_output: int = MAX_TOOL_OUTPUT,
 ) -> LoopResult:
     """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
 
     The time cap (seconds from the start of this call) is checked before each request; None: no cap. After the tool
     calls of step `step_cap - 2`, `reminder` (None: no reminder) is appended to the last tool result of that step.
+    `max_output`: bytes of a tool output the model sees (exp7's agents use less than the coordinator's default).
     A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
     tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
     UnicodeDecodeError, OutputLimitExceededError): tools must catch their own host-side errors."""
@@ -193,7 +195,7 @@ async def run_loop(
         messages.append(output.message)
         if not output.message.tool_calls:
             return LoopResult("final_answer", steps, compactions, reminder_given)
-        results = (await execute_tools(messages, tools, max_output=MAX_TOOL_OUTPUT)).messages
+        results = (await execute_tools(messages, tools, max_output=max_output)).messages
         messages.extend(results)
         if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
             reminder_given = append_reminder(results, reminder)

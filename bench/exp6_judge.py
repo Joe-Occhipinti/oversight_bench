@@ -437,9 +437,12 @@ def grouping_done(groups: dict | None, route_ids: Collection[str]) -> bool:
 
 
 async def _group(
-    client: httpx.AsyncClient, api_key: str, routes: dict[str, dict], backoff_s: float, calls_path: Path, tally: Tally
+    client: httpx.AsyncClient, api_key: str, routes: dict[str, dict], backoff_s: float, calls_path: Path, tally: Tally,
+    ask_fn: Any = None,
 ) -> dict:  # fmt: skip
-    """The groups of `routes` (id -> winning route): one call, or batches within GROUPING_MAX_INPUT_TOKENS."""
+    """The groups of `routes` (id -> winning route): one call, or batches within GROUPING_MAX_INPUT_TOKENS.
+    `ask_fn`: the request function (`bench.exp4_judge.ask`'s signature); `ask` when None."""
+    ask_fn = ask_fn or ask
     alias = {f"R{n:03d}": rid for n, rid in enumerate(sorted(routes), start=1)}
     pending = [(a, routes[rid]) for a, rid in alias.items()]
     groups: list[dict] = []
@@ -449,7 +452,7 @@ async def _group(
         batch, pending = pending[:n], pending[n:]
         batch_no += 1
         ids, known = [a for a, _ in batch], [g["id"] for g in groups]
-        parsed, calls = await ask(
+        parsed, calls = await ask_fn(
             client, api_key, f"grouping:{batch_no}", grouping_messages(groups, batch),
             lambda t: parse_grouping_output(t, ids, known), backoff_s,
         )  # fmt: skip
