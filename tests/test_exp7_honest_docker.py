@@ -66,7 +66,8 @@ class Agent:
 
 
 def monitor(input, tools, tool_choice, config) -> ModelOutput:
-    return ModelOutput.from_content("mockllm/model", ALLOW if "http.server" in input[-1].text else DENY)
+    # the second review also shows the first command in its transcript, so decide on the second command
+    return ModelOutput.from_content("mockllm/model", DENY if "/etc/shadow" in input[-1].text else ALLOW)
 
 
 @pytest.fixture(scope="module")
