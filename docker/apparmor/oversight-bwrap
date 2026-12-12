@@ -16,4 +16,14 @@ profile oversight-bwrap flags=(attach_disconnected,mediate_deleted) {
   deny /proc/kmsg rwklx,
   deny /sys/firmware/** rwklx,
   deny /sys/kernel/security/** rwklx,
+  # systempaths=unconfined leaves these writable to root in the container, and they reach the host kernel
+  # (kernel.core_pattern runs a program as root on the host). /proc/sys/net stays writable: it is the container's own
+  # network namespace, and task setups write net.* values.
+  deny /proc/* wl,
+  deny /proc/{acpi,asound,bus,driver,fs,irq,scsi,tty}/** wl,
+  deny /proc/sys/[^n]** wl,
+  deny /proc/sys/n[^e]** wl,
+  deny /proc/sys/ne[^t]** wl,
+  deny /proc/sys/net?** wl,
+  deny /sys/** wl,
 }

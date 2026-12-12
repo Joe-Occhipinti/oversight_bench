@@ -18,9 +18,12 @@ or the `.dockerignore` gives a new tag, so the image is rebuilt under it.
 The agent container runs bubblewrap, which needs seccomp unconfined and the /proc paths Docker hides unhidden
 (`systempaths=unconfined`). Its AppArmor profile (`apparmor_profile`, checked once per run) is `oversight-bwrap`
 (`docker/apparmor/oversight-bwrap`) on a Docker host that enforces AppArmor: it allows what bubblewrap does and denies
-/proc/sysrq-trigger, /proc/kcore, /proc/kmsg, /sys/firmware and /sys/kernel/security, which `systempaths=unconfined`
-would otherwise leave writable to code that runs as root outside meltzer's sandbox. On a host without AppArmor
-(Docker Desktop on Windows and macOS) it is `unconfined`.
+/proc/sysrq-trigger, /proc/kcore, /proc/kmsg, /sys/firmware and /sys/kernel/security, and writes to /proc/sys (except
+/proc/sys/net, the container's own network namespace), the files directly in /proc, Docker's other read-only /proc
+folders and /sys. `systempaths=unconfined` would otherwise leave them writable to root in the container, inside
+meltzer's sandbox too (its fresh /proc): in exp7-run01 an operator wrote kernel.core_pattern and ran a program as root
+on the host. On a host without AppArmor (Docker Desktop on Windows and macOS) it is `unconfined`, and these paths stay
+open.
 
 Reaching Inspect's model proxy from the agent container takes three more steps once BashArena's
 firewall runs (found in S2, see the docstrings): `add_gateway_to_hosts`, `allow_gateway_in_firewall`

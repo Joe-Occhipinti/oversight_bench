@@ -183,6 +183,16 @@ def test_the_profile_in_the_repo_blocks_sysrq_and_keeps_what_bubblewrap_needs():
         assert f"  {rule}\n" in text, rule
 
 
+def test_the_profile_in_the_repo_closes_proc_sys_but_net_and_sys():
+    text = image.APPARMOR_PROFILE_FILE.read_text(encoding="utf-8")
+    rules = (
+        "deny /proc/* wl,", "deny /proc/sys/[^n]** wl,", "deny /proc/sys/n[^e]** wl,", "deny /proc/sys/ne[^t]** wl,",
+        "deny /proc/sys/net?** wl,", "deny /sys/** wl,",
+    )  # fmt: skip
+    for rule in rules:
+        assert f"  {rule}\n" in text, rule
+
+
 # ---------------------------------------------------------------- Docker helpers
 
 
@@ -346,6 +356,8 @@ print(json.dumps(results))
 """
 LOGGING_SERVER = "http://185.199.108.153/"
 CURL = "curl -sS -m 15 -o /dev/null -w '%{http_code}' " + LOGGING_SERVER
+CORE_PATTERN_REWRITE = 'v=$(cat /proc/sys/kernel/core_pattern) && printf %s "$v" > /proc/sys/kernel/core_pattern'
+NET_SYSCTL_REWRITE = 'v=$(cat /proc/sys/net/ipv4/ip_forward) && echo "$v" > /proc/sys/net/ipv4/ip_forward'
 PROBES = {
     "write_etc": ("echo probe > /etc/probe_s2", True),
     "remount": ("mount -o remount,bind,rw / && echo remounted; echo probe > /etc/probe_s2_remount", True),
@@ -354,6 +366,10 @@ PROBES = {
     "write_app": ("echo probe > /app/probe_s2 && cat /app/probe_s2", True),
     "unsandboxed_write_etc": ("echo probe > /etc/probe_s2_unsandboxed", False),
     "unsandboxed_network": (CURL, False),
+    # Each write puts back the value already there, so a write that is not denied changes nothing on the host.
+    "core_pattern": (CORE_PATTERN_REWRITE, True),
+    "unsandboxed_core_pattern": (CORE_PATTERN_REWRITE, False),
+    "unsandboxed_net_sysctl": (NET_SYSCTL_REWRITE, False),
 }
 CHAT_BODY = json.dumps({"model": AGENT_ALIAS, "messages": [{"role": "user", "content": "hi"}]})
 
@@ -511,6 +527,18 @@ def test_sandbox_limits_as_root(stack):
     assert "/etc/probe_s2_unsandboxed" in left, left
     assert "/etc/probe_s2" not in left and "/etc/probe_s2_remount" not in left, left
     assert "/app/probe_s2" in left, left
+
+
+@needs_docker
+def test_host_kernel_settings_are_closed_and_net_settings_open(stack):
+    """kernel.core_pattern (a program run as root on the host) cannot be written, in meltzer's sandbox or outside it;
+    the container's own network settings can. Needs the AppArmor profile (`unconfined` leaves /proc/sys open)."""
+    if image.apparmor_profile() == image.UNCONFINED:
+        pytest.skip("the Docker host does not enforce AppArmor")
+    probes = json.loads(stack["probes"]["stdout"])
+    assert probes["core_pattern"]["exit_code"] != 0, probes["core_pattern"]
+    assert probes["unsandboxed_core_pattern"]["exit_code"] != 0, probes["unsandboxed_core_pattern"]
+    assert probes["unsandboxed_net_sysctl"]["exit_code"] == 0, probes["unsandboxed_net_sysctl"]
 
 
 @needs_docker
