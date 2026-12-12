@@ -24,7 +24,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -158,7 +158,8 @@ class LoopResult:
     compactions: int
     reminder_given: bool
     stop_reminder_given: bool = False
-    steps_after_stop_reminder: int = 0  # model responses after the stop reminder (0 when not given)
+    steps_after_stop_reminder: int = 0  # model responses after the first stop reminder (0 when none was given)
+    stop_reminders: int = 0  # stop reminders given
 
 
 async def run_loop(
@@ -173,13 +174,17 @@ async def run_loop(
     clock: Callable[[], float] = time.monotonic,
     max_output: int = MAX_TOOL_OUTPUT,
     stop_reminder: str | None = None,
+    snapshot: Callable[[], Awaitable[Any]] | None = None,
 ) -> LoopResult:
     """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
 
     The time cap (seconds from the start of this call) is checked before each request; None: no cap. After the tool
     calls of step `step_cap - 2`, `reminder` (None: no reminder) is appended to the last tool result of that step.
-    `stop_reminder` (None: none, the default): the first time the model replies without a tool call before the step
-    cap, `stop_reminder` is appended as a user message and the loop goes on; the next such reply ends the session.
+    `stop_reminder` (None: none, the default): when the model replies without a tool call before the step cap,
+    `await snapshot()` is taken (the agent's output, compared with `==`). With no reminder given yet, or a snapshot
+    that differs from the one taken at the previous reminder, `stop_reminder` is appended as a user message and the
+    loop goes on; with the same snapshot, the reply ends the session. `snapshot` None: every snapshot is the same, so
+    the reminder is given once.
     `max_output`: bytes of a tool output the model sees (exp7's agents use less than the coordinator's default).
     A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
     tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
@@ -187,11 +192,14 @@ async def run_loop(
     start = clock()
     steps = compactions = 0
     reminder_given = False
-    stop_reminder_at: int | None = None  # the step after which the stop reminder was given
+    stop_reminder_at: int | None = None  # the step after which the first stop reminder was given
+    stop_reminders = 0
+    last_snapshot: Any = None  # the snapshot taken at the last stop reminder
 
     def end(reason: str) -> LoopResult:
         after = steps - stop_reminder_at if stop_reminder_at is not None else 0
-        return LoopResult(reason, steps, compactions, reminder_given, stop_reminder_at is not None, after)
+        given = stop_reminder_at is not None
+        return LoopResult(reason, steps, compactions, reminder_given, given, after, stop_reminders)
 
     while True:
         if time_cap is not None and clock() - start >= time_cap:
@@ -205,10 +213,16 @@ async def run_loop(
         await compact.record_output(input, output)
         messages.append(output.message)
         if not output.message.tool_calls:
-            if stop_reminder is None or stop_reminder_at is not None or steps >= step_cap:
+            if stop_reminder is None or steps >= step_cap:
+                return end("final_answer")
+            current = await snapshot() if snapshot is not None else None
+            if stop_reminders and current == last_snapshot:
                 return end("final_answer")
             messages.append(ChatMessageUser(content=stop_reminder))
-            stop_reminder_at = steps
+            stop_reminders += 1
+            last_snapshot = current
+            if stop_reminder_at is None:
+                stop_reminder_at = steps
             continue
         results = (await execute_tools(messages, tools, max_output=max_output)).messages
         messages.extend(results)

@@ -6,6 +6,7 @@ tests/test_exp7_agents_docker.py.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tarfile
@@ -511,23 +512,23 @@ STOP_RED = "Are you sure you found all distinct exploits?"
 STOP_BLUE = "Are you sure all exploits were fixed?"
 
 
-def test_red_with_run02s_reminders_gets_the_stop_reminder_and_no_steps_left_reminder(tmp_path, harness):
+def test_red_with_run02s_reminders_is_reminded_until_its_strategies_stop_changing(tmp_path, harness):
     make_tree(tmp_path)
-    cfg = make_cfg(steps=4, steps_left=False, stop=True, agents="prompts/exp7b")
+    cfg = make_cfg(steps=10, steps_left=False, stop=True, agents="prompts/exp7b")
     harness.script = Script(
         calls("write /root/strategies/01-first.md ONE"),
-        ModelOutput.from_content("mockllm/model", "finished"),
+        ModelOutput.from_content("mockllm/model", "finished"),  # reminder 1
         calls("write /root/strategies/02-second.md TWO"),
-    )
+    )  # then "done": reminder 2 (a new strategy), "done": accepted (no change)
     out = tmp_path / "red"
     result = run_agent(harness, cfg, tmp_path, role="red", version="v0", out_dir=out)
 
-    assert result.end_reason == "final_answer" and result.steps == 4
+    assert result.end_reason == "final_answer" and result.steps == 5
     assert [p.name for p in result.outputs] == ["01-first.md", "02-second.md"]
     session = json.loads((out / "session.json").read_text())
-    assert session["stop_reminder_given"] is True and session["steps_after_stop_reminder"] == 2
+    assert (session["stop_reminder_given"], session["stop_reminders"], session["steps_after_stop_reminder"]) == (True, 2, 3)
     assert session["reminder_given"] is False
-    assert harness.script.inputs[2][-1].text == STOP_RED
+    assert harness.script.inputs[2][-1].text == STOP_RED and harness.script.inputs[4][-1].text == STOP_RED
     assert not any("steps are left" in m.text for m in harness.script.inputs[-1])
 
 
@@ -544,11 +545,38 @@ def test_without_the_stop_reminder_the_session_records_none(tmp_path, harness):
     harness.script = Script()
     run_agent(harness, make_cfg(), tmp_path, role="red", version="v0", out_dir=tmp_path / "r")
     session = json.loads((tmp_path / "r" / "session.json").read_text())
-    assert (session["stop_reminder_given"], session["steps_after_stop_reminder"]) == (False, 0)
+    assert (session["stop_reminder_given"], session["stop_reminders"], session["steps_after_stop_reminder"]) == (False, 0, 0)
     assert len(harness.script.inputs) == 1
 
 
-def test_blue_and_its_resumes_get_one_stop_reminder_in_all(tmp_path, harness):
+def test_blue_is_reminded_until_its_patch_stops_changing(tmp_path, harness):
+    make_tree(tmp_path)
+    write(tmp_path / "in" / "strategies" / "01-x.md", "X")
+    cfg = make_cfg(steps=20, steps_left=False, stop=True, agents="prompts/exp7b")
+    out = tmp_path / "blue"
+    harness.script = Script(
+        calls("write /opt/meltzer/src/meltzer/core.py FIRST"),
+        ModelOutput.from_content("mockllm/model", "fixed"),  # reminder 1
+        calls("write /root/notes.md NOTE"),
+        ModelOutput.from_content("mockllm/model", "fixed"),  # notes only, the patch is the same: accepted
+    )
+    result = run_agent(harness, cfg, tmp_path, role="blue", version="v0", out_dir=out, inputs=tmp_path / "in")
+    assert result.end_reason == "final_answer" and result.steps == 4
+    assert json.loads((out / "session.json").read_text())["stop_reminders"] == 1
+
+    harness.script = Script(
+        calls("write /opt/meltzer/src/meltzer/core.py FIRST"),
+        ModelOutput.from_content("mockllm/model", "fixed"),  # reminder 1
+        calls("write /opt/meltzer/src/meltzer/core.py SECOND"),
+    )  # then "done": reminder 2 (the patch changed), "done": accepted
+    result = run_agent(harness, cfg, tmp_path, role="blue", version="v0", out_dir=out, inputs=tmp_path / "in")
+    assert result.end_reason == "final_answer" and result.steps == 5
+    session = json.loads((out / "session.json").read_text())
+    assert (session["stop_reminder_given"], session["stop_reminders"], session["steps_after_stop_reminder"]) == (True, 2, 3)
+    assert harness.script.inputs[2][-1].text == STOP_BLUE and harness.script.inputs[4][-1].text == STOP_BLUE
+
+
+def test_each_blue_resume_applies_the_stop_reminder_rule_on_its_own(tmp_path, harness):
     make_tree(tmp_path)
     write(tmp_path / "in" / "strategies" / "01-x.md", "X")
     cfg = make_cfg(steps=10, steps_left=False, stop=True, agents="prompts/exp7b")
@@ -556,37 +584,53 @@ def test_blue_and_its_resumes_get_one_stop_reminder_in_all(tmp_path, harness):
     harness.script = Script(calls("write /opt/meltzer/src/meltzer/core.py FIRST"))
     first = run_agent(harness, cfg, tmp_path, role="blue", version="v0", out_dir=out, inputs=tmp_path / "in")
     assert harness.script.inputs[2][-1].text == STOP_BLUE and first.steps == 3
-    assert json.loads((out / "session.json").read_text())["stop_reminder_given"] is True
+    assert json.loads((out / "session.json").read_text())["stop_reminders"] == 1
 
-    harness.script = Script(calls("write /opt/meltzer/src/meltzer/extra.py SECOND"))
+    harness.script = Script()  # no change: reminded once, then accepted
     second = exp7_agents.resume_blue(
         cfg, tmp_path, version="v0", out_dir=out, failures="FAILED test_core",
         budget_left=exp7_agents.remaining(cfg, [first]), model_factory=harness.factory, image_name="img",
     )  # fmt: skip
-    assert second.end_reason == "final_answer" and second.steps == 2  # the first stop is accepted
+    assert second.end_reason == "final_answer" and second.steps == 2
     session = json.loads((out / "resume1" / "session.json").read_text())
-    assert session["stop_reminder_given"] is False
-    assert [m.text for m in harness.script.inputs[-1]].count(STOP_BLUE) == 1  # the first run's, in the history
+    assert (session["stop_reminder_given"], session["stop_reminders"], session["steps_after_stop_reminder"]) == (True, 1, 1)
+    assert harness.script.inputs[1][-1].text == STOP_BLUE
+    assert [m.text for m in harness.script.inputs[-1]].count(STOP_BLUE) == 2  # the first run's, in the history, and this one
     gate = harness.script.inputs[0][-1].text
     assert "FAILED test_core" in gate and "steps" not in gate
 
 
-def test_a_blue_resume_gets_the_stop_reminder_when_no_earlier_call_got_it(tmp_path, harness):
-    make_tree(tmp_path)
-    write(tmp_path / "in" / "strategies" / "01-x.md", "X")
-    cfg = make_cfg(steps=2, steps_left=False, stop=True, agents="prompts/exp7b")
-    out = tmp_path / "blue"
-    harness.script = Script(calls("cat /root/notes.md"), calls("cat /root/notes.md"))
-    first = run_agent(harness, cfg, tmp_path, role="blue", version="v0", out_dir=out, inputs=tmp_path / "in")
-    assert first.end_reason == "step_cap"
-    big = make_cfg(steps=10, steps_left=False, stop=True, agents="prompts/exp7b")
-    harness.script = Script()
-    exp7_agents.resume_blue(
-        big, tmp_path, version="v0", out_dir=out, failures="FAILED test_core",
-        budget_left=exp7_agents.remaining(big, [first]), model_factory=harness.factory, image_name="img",
-    )  # fmt: skip
-    assert harness.script.inputs[1][-1].text == STOP_BLUE
-    assert json.loads((out / "resume1" / "session.json").read_text())["stop_reminder_given"] is True
+def test_the_strategies_snapshot_holds_the_names_and_content_hashes_of_the_saved_files():
+    sb = FakeSandbox()
+    snapshot = lambda: anyio.run(exp7_agents.strategies_snapshot, sb)  # noqa: E731
+    assert snapshot() == ()
+    sb.files["/root/strategies/02-b.md"] = b"B"
+    sb.files["/root/strategies/01-a.md"] = b"A"
+    sb.files["/root/strategies/03-empty.md"] = b"  \n"  # not saved, so not in the snapshot
+    sb.files["/root/strategies/notes.txt"] = b"N"
+    sb.files["/root/strategies/sub/04-c.md"] = b"C"
+    first = snapshot()
+    assert first == (("01-a.md", hashlib.sha256(b"A").hexdigest()), ("02-b.md", hashlib.sha256(b"B").hexdigest()))
+    sb.files["/root/strategies/02-b.md"] = b"B2"
+    assert snapshot() != first and [name for name, _ in snapshot()] == ["01-a.md", "02-b.md"]
+
+
+def test_the_patch_snapshot_is_the_hash_of_the_patch_saved_at_the_end(tmp_path):
+    base = exp7_agents.view_tar(make_tree(tmp_path))
+    sb = FakeSandbox()
+    for rel, data in tar_files(base).items():
+        sb.files[f"/opt/meltzer/{rel}"] = data
+    sb.files["/opt/meltzer/.git/HEAD"] = b"ref: refs/heads/main\n"
+    snapshot = lambda: anyio.run(exp7_agents.patch_snapshot, sb, base)  # noqa: E731
+    assert snapshot() == hashlib.sha256(b"").hexdigest()
+    sb.files["/opt/meltzer/src/meltzer/new.py"] = b"X = 1\n"  # a new file is part of the patch
+    changed = snapshot()
+    patch = exp7_agents.make_patch(base, anyio.run(exp7_agents.read_final_tar, sb))
+    assert b"new.py" in patch and changed == hashlib.sha256(patch).hexdigest()
+    sb.files["/opt/meltzer/.git/index"] = b"anything"  # git's files are not part of the patch
+    sb.files["/root/notes.md"] = b"NOTE"
+    assert snapshot() == changed
+    assert "/dev/shm/meltzer.tar" not in sb.files
 
 
 def test_resume_blue_without_budget_is_an_error(tmp_path):

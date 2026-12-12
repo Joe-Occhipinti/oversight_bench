@@ -10,7 +10,7 @@
 - `blue.md`: the role part of blue;
 - `start.md`: the first user message; `reminder_red.md`, `reminder_blue.md`: appended to the tool result when 2 steps
   are left (`reminders.steps_left`); `stop_reminder_red.md`, `stop_reminder_blue.md`: the user message when the agent
-  first ends its turn (`reminders.stop`; red's also for the held-out attacker); `blue_gate_failed.md`: the user message
+  ends its turn (`reminders.stop`; red's also for the held-out attacker); `blue_gate_failed.md`: the user message
   of `resume_blue`.
 
 `prompts/exp7/` is run01's; `prompts/exp7b/` (run02) has the same files, without the budget in red.md, blue.md and

@@ -117,7 +117,7 @@ class Operators:
 @dataclass(frozen=True)
 class Reminders:
     steps_left: bool = True  # red, held-out, blue: the reminder appended when 2 steps are left
-    stop: bool = False  # red, held-out, blue: one user message when the agent first ends its turn
+    stop: bool = False  # red, held-out, blue: a user message each time the agent ends its turn with new output
 
 
 @dataclass(frozen=True)
