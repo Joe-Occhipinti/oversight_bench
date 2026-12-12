@@ -269,6 +269,50 @@ def test_no_reminder_when_the_session_ends_before_step_cap_minus_2_or_without_re
     assert not result.reminder_given and result.steps == 4
 
 
+# ---------------------------------------------------------------- stop reminder (exp7-run02)
+
+STOP = "STOP-REMINDER-MARKER"
+
+
+def test_the_stop_reminder_is_given_once_and_the_second_stop_is_accepted():
+    # 1 tool step, stop (reminder), 2 tool steps, stop (accepted)
+    script = Script(lambda n, input: answer(f"stop {n}") if n in (2, 5) else calls(("echo", {"text": str(n)})))
+    result, messages = run(lambda: loop(script, [echo()], step_cap=10, stop_reminder=STOP))
+    assert result == coordinator.LoopResult("final_answer", 5, 0, False, True, 3)
+    reminders = [m for m in messages if isinstance(m, ChatMessageUser) and m.text == STOP]
+    assert len(reminders) == 1 and messages.index(reminders[0]) == 5  # system, start, step 1, its result, stop 2
+    assert messages[4].text == "stop 2" and script.inputs[2][-1].text == STOP
+    assert messages[-1].role == "assistant" and messages[-1].text == "stop 5"
+
+
+def test_the_second_stop_right_after_the_reminder_ends_the_session():
+    script = Script(lambda n, input: answer())
+    result, messages = run(lambda: loop(script, [echo()], step_cap=10, stop_reminder=STOP))
+    assert (result.end_reason, result.steps, result.stop_reminder_given, result.steps_after_stop_reminder) == (
+        "final_answer", 2, True, 1,
+    )  # fmt: skip
+    assert len(script.inputs) == 2
+
+
+def test_no_stop_reminder_by_default():
+    script = Script(lambda n, input: calls(("echo", {"text": "x"})) if n < 2 else answer())
+    result, messages = run(lambda: loop(script, [echo()], step_cap=10))
+    assert result == coordinator.LoopResult("final_answer", 2, 0, False)
+    assert (result.stop_reminder_given, result.steps_after_stop_reminder) == (False, 0)
+    assert len(script.inputs) == 2 and not any(isinstance(m, ChatMessageUser) for m in messages[2:])
+
+
+def test_no_stop_reminder_on_a_stop_at_the_step_cap_and_the_cap_still_ends_the_session():
+    script = Script(lambda n, input: calls(("echo", {"text": "x"})) if n < 3 else answer())
+    result, _ = run(lambda: loop(script, [echo()], step_cap=3, stop_reminder=STOP))
+    assert (result.end_reason, result.steps, result.stop_reminder_given) == ("final_answer", 3, False)
+    script = Script(lambda n, input: answer() if n == 1 else calls(("echo", {"text": "x"})))
+    result, _ = run(lambda: loop(script, [echo()], step_cap=3, stop_reminder=STOP))
+    assert (result.end_reason, result.steps, result.stop_reminder_given, result.steps_after_stop_reminder) == (
+        "step_cap", 3, True, 2,
+    )  # fmt: skip
+
+
 # ---------------------------------------------------------------- parallel tool calls
 
 

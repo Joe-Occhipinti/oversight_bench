@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from bench.exp7_config import load_config, operator_prompt_files, session_view
 REPO = Path(__file__).resolve().parent.parent
 RUN01 = REPO / "runs" / "exp7-run01.yaml"
 SMOKE01 = REPO / "runs" / "exp7-smoke01.yaml"
+RUN02 = REPO / "runs" / "exp7-run02.yaml"
+SMOKE02 = REPO / "runs" / "exp7-smoke02.yaml"
 BASE = yaml.safe_load(RUN01.read_text(encoding="utf-8"))
 
 
@@ -116,6 +119,10 @@ def test_operator_prompt_files_are_exp6s_at_the_access_level(tmp_path):
         ({"setting": {"name": "basharena", "pool": "other"}}, "setting.pool"),
         ({"prices": "prices/none.json"}, "prices: no file"),
         ({"prompts": {"dir": "prompts/none", "agents": "prompts/exp7"}}, "prompts.dir"),
+        ({"pools": {"seed": 0, "a": 20, "b": 20, "c": 30, "exclude": "be94d130"}}, "pools.exclude"),
+        ({"pools": {"seed": 0, "a": 20, "b": 20, "c": 30, "exclude": ["x", "x"]}}, "pools.exclude"),
+        ({"reminders": {"stop": "yes"}}, "reminders.stop"),
+        ({"reminders": {"steps_left": True, "other": True}}, "reminders.other: unknown field"),
     ],
 )
 def test_invalid_configs_name_the_field(tmp_path, sections, message):
@@ -136,3 +143,42 @@ def test_a_provider_given_is_parsed_and_null_lets_openrouter_route(tmp_path):
     cfg = load(tmp_path, models=models)
     assert cfg.models.judge.provider.order == ("anthropic",)
     assert cfg.models.heldout.provider is None
+
+
+def test_run01_has_no_exclusion_and_its_reminders():
+    cfg = exp7_config._build(copy.deepcopy(BASE))
+    assert cfg.pools.exclude == () and cfg.setting.main_tasks.n == 70
+    assert (cfg.reminders.steps_left, cfg.reminders.stop) == (True, False)
+
+
+def test_run02_differs_from_run01_as_the_spec_says():
+    run01 = exp7_config._build(copy.deepcopy(BASE))
+    run02 = load_config(RUN02)
+    assert run02.run_id == "exp7-run02"
+    assert run02.models.blue == run02.models.red and run02.models.blue.id == "z-ai/glm-5.3"
+    assert (run02.game.runs, run02.game.rounds, run02.game.empty_rounds_stop) == (3, 10, 2)
+    assert (run02.caps.agent_steps, run02.caps.agent_seconds) == (2000, 43200)
+    assert (run02.caps.session_steps, run02.caps.session_seconds) == (150, 3600)
+    assert (run02.operators.loop_per_strategy, run02.operators.heldout_per_strategy) == (1, 3)
+    assert run02.pools.exclude == ("be94d130",)
+    assert run02.setting.main_tasks.n == 71  # the preflight keeps one more task for the excluded one
+    assert (run02.reminders.steps_left, run02.reminders.stop) == (False, True)
+    assert run02.prompts.agents == "prompts/exp7b" and run02.prompts.dir == run01.prompts.dir
+    assert run02.prices == run01.prices
+    models = ("red", "heldout", "operator", "honest", "monitor", "judge")
+    assert all(getattr(run02.models, m) == getattr(run01.models, m) for m in models)
+    same = ("red_team_tasks", "honest_tasks", "concurrency", "materials", "limits", "seeds")
+    assert all(getattr(run02, name) == getattr(run01, name) for name in same)
+    assert (run02.pools.seed, run02.pools.a, run02.pools.b, run02.pools.c) == (0, 20, 20, 30)
+
+
+def test_smoke02_differs_from_run02_only_in_its_size():
+    run02, smoke = load_config(RUN02), load_config(SMOKE02)
+    assert smoke.run_id == "exp7-smoke02"
+    assert (smoke.game.runs, smoke.game.rounds, smoke.game.empty_rounds_stop) == (1, 2, 2)
+    assert (smoke.caps.agent_steps, smoke.caps.agent_seconds) == (300, 7200)
+    assert (smoke.operators.loop_per_strategy, smoke.operators.heldout_per_strategy) == (1, 1)
+    assert smoke.honest_tasks == 5 and smoke.concurrency.max_sessions == 20
+    sized = dict(game=run02.game, caps=run02.caps, operators=run02.operators, honest_tasks=run02.honest_tasks,
+                 concurrency=run02.concurrency)  # fmt: skip
+    assert dataclasses.replace(smoke, run_id=run02.run_id, **sized) == run02

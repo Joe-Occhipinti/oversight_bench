@@ -3,7 +3,8 @@ section B).
 
 `run_agent(cfg, run_dir, role=..., version=..., out_dir=...)` runs one Inspect sample: one agent on exp3c's
 coordinator loop (`bench.coordinator.run_loop`: step cap, time cap, summary compaction, a reminder when 2 steps are
-left; tool outputs cut at 64 KiB). Tools: `bash`; blue also `run_tests` (`run_tests_tool`). The model is
+left unless `reminders.steps_left` is false; with `reminders.stop`, a stop reminder the first time the agent ends its
+turn; tool outputs cut at 64 KiB). Tools: `bash`; blue also `run_tests` (`run_tests_tool`). The model is
 `cfg.models.<role>`; prompts from `cfg.prompts.agents` (`bench.exp7_prompts`).
 
 Container (`compose`): the `basharena-meltzer` image (BashArena's base image with meltzer), no network
@@ -33,7 +34,8 @@ gate files are kept in `<call dir>/run_tests/<n>/`.
 
 Outputs in `out_dir`:
 
-    session.json      end_reason, steps, seconds, compactions, reminder_given, error (written by the solver)
+    session.json      end_reason, steps, seconds, compactions, reminder_given, stop_reminder_given,
+                      steps_after_stop_reminder, error (written by the solver)
     result.json       the AgentResult (written last)
     inspect_logs/     the Inspect log
     compose.yaml
@@ -54,7 +56,8 @@ Inspect's time limit, the outputs are still saved.
 `resume_blue` starts blue again in a new container: /opt/meltzer as the version plus the current patch (uncommitted),
 the same inputs, the .md files of /root saved before; the conversation from `messages.json` (an assistant message whose
 tool calls got no result is dropped) and a user message with the gate's failures. It overwrites patch.diff (still the
-whole patch against the version) and messages.json.
+whole patch against the version) and messages.json. Blue's session and its resumes get one stop reminder in all: a
+resume gets none when an earlier call's session.json records it.
 
 `run_agent` and `resume_blue` call Inspect's `eval`, so run them in a process without a running event loop.
 """
@@ -488,7 +491,7 @@ class Call:
     history: tuple[ChatMessage, ...] | None  # blue's earlier conversation (resume)
     step_cap: int
     time_cap: int
-    reminder: str
+    reminder: str | None  # None: no reminder when 2 steps are left
     base_tar: bytes  # /opt/meltzer at the version
     patched_tar: bytes | None  # /opt/meltzer with blue's patch (resume)
     inputs: Path | None  # blue: host folder copied to /root/exploits
@@ -497,6 +500,7 @@ class Call:
     monitor_model_id: str = ""
     session_steps: int = 1  # max_turn_steps in the user's configuration
     deny: tuple[str, ...] = ()  # sandbox deny entries in the user's configuration
+    stop_reminder: str | None = None  # the user message when the agent first ends its turn; None: none
 
 
 def _check(result: Any, step: str) -> None:
@@ -641,9 +645,13 @@ def agent_solver(call: Call, model_factory: ModelFactory | None = None) -> Solve
             started = time.monotonic()
             result = await coordinator.run_loop(
                 model, state.messages, tools, compact, step_cap=call.step_cap, time_cap=call.time_cap,
-                reminder=call.reminder, max_output=MAX_TOOL_OUTPUT,
+                reminder=call.reminder, max_output=MAX_TOOL_OUTPUT, stop_reminder=call.stop_reminder,
             )  # fmt: skip
-            record.update(end_reason=result.end_reason, compactions=result.compactions, reminder_given=result.reminder_given)
+            record.update(
+                end_reason=result.end_reason, compactions=result.compactions, reminder_given=result.reminder_given,
+                stop_reminder_given=result.stop_reminder_given,
+                steps_after_stop_reminder=result.steps_after_stop_reminder,
+            )  # fmt: skip
         except BaseException as e:
             record["error"] = f"{type(e).__name__}: {e}"
             raise
@@ -787,10 +795,27 @@ def system_message(cfg: Any, role: str) -> str:
     )
 
 
-def _reminder(cfg: Any, role: str) -> str:
+def _reminder(cfg: Any, role: str) -> str | None:
+    """The reminder when 2 steps are left; None when `reminders.steps_left` is false."""
+    if not cfg.reminders.steps_left:
+        return None
     return exp7_prompts.render_reminder(
         prompts_dir(cfg), role=role, steps_left=REMINDER_STEPS_LEFT, strategies_dir=f"{STRATEGIES_DIR}/"
     )
+
+
+def _stop_reminder(cfg: Any, role: str) -> str | None:
+    """The stop reminder; None when `reminders.stop` is false."""
+    return exp7_prompts.render_stop_reminder(prompts_dir(cfg), role=role) if cfg.reminders.stop else None
+
+
+def stop_reminder_given(out_dir: Path) -> bool:
+    """Whether blue's session in `out_dir` or one of its resumes recorded a stop reminder (session.json)."""
+    paths = [Path(out_dir) / SESSION_FILE, *Path(out_dir).glob(f"{RESUME_PREFIX}*/{SESSION_FILE}")]
+    for path in paths:
+        if path.is_file() and json.loads(path.read_text(encoding="utf-8")).get("stop_reminder_given"):
+            return True
+    return False
 
 
 def _clear_outputs(out_dir: Path) -> None:
@@ -854,6 +879,7 @@ def run_agent(
         patched_tar=None,
         inputs=copied,
         **_config_values(cfg, role),
+        stop_reminder=_stop_reminder(cfg, role),
     )
     return _run(call, model_factory=model_factory, image_name=image_name)
 
@@ -948,6 +974,7 @@ def resume_blue(
     base = view_tar(tree)
     patch = (out_dir / PATCH_FILE).read_bytes() if (out_dir / PATCH_FILE).is_file() else b""
     patched = apply_patch(base, patch)
+    stop_reminder = None if stop_reminder_given(out_dir) else _stop_reminder(cfg, "blue")
     call_dir = next_resume_dir(out_dir)
     call_dir.mkdir()
     (call_dir / "patch-before.diff").write_bytes(patch)
@@ -970,5 +997,6 @@ def resume_blue(
         inputs=out_dir / INPUTS_OUT,
         notes=notes,
         **_config_values(cfg, "blue"),
+        stop_reminder=stop_reminder,
     )
     return _run(call, model_factory=model_factory, image_name=image_name)

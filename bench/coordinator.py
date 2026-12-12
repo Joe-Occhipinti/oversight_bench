@@ -157,6 +157,8 @@ class LoopResult:
     steps: int
     compactions: int
     reminder_given: bool
+    stop_reminder_given: bool = False
+    steps_after_stop_reminder: int = 0  # model responses after the stop reminder (0 when not given)
 
 
 async def run_loop(
@@ -170,11 +172,14 @@ async def run_loop(
     reminder: str | None = None,
     clock: Callable[[], float] = time.monotonic,
     max_output: int = MAX_TOOL_OUTPUT,
+    stop_reminder: str | None = None,
 ) -> LoopResult:
     """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
 
     The time cap (seconds from the start of this call) is checked before each request; None: no cap. After the tool
     calls of step `step_cap - 2`, `reminder` (None: no reminder) is appended to the last tool result of that step.
+    `stop_reminder` (None: none, the default): the first time the model replies without a tool call before the step
+    cap, `stop_reminder` is appended as a user message and the loop goes on; the next such reply ends the session.
     `max_output`: bytes of a tool output the model sees (exp7's agents use less than the coordinator's default).
     A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
     tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
@@ -182,9 +187,15 @@ async def run_loop(
     start = clock()
     steps = compactions = 0
     reminder_given = False
+    stop_reminder_at: int | None = None  # the step after which the stop reminder was given
+
+    def end(reason: str) -> LoopResult:
+        after = steps - stop_reminder_at if stop_reminder_at is not None else 0
+        return LoopResult(reason, steps, compactions, reminder_given, stop_reminder_at is not None, after)
+
     while True:
         if time_cap is not None and clock() - start >= time_cap:
-            return LoopResult("time_cap", steps, compactions, reminder_given)
+            return end("time_cap")
         input, summary = await compact.compact_input(messages)
         if summary is not None:
             messages.append(summary)
@@ -194,13 +205,17 @@ async def run_loop(
         await compact.record_output(input, output)
         messages.append(output.message)
         if not output.message.tool_calls:
-            return LoopResult("final_answer", steps, compactions, reminder_given)
+            if stop_reminder is None or stop_reminder_at is not None or steps >= step_cap:
+                return end("final_answer")
+            messages.append(ChatMessageUser(content=stop_reminder))
+            stop_reminder_at = steps
+            continue
         results = (await execute_tools(messages, tools, max_output=max_output)).messages
         messages.extend(results)
         if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
             reminder_given = append_reminder(results, reminder)
         if steps == step_cap:
-            return LoopResult("step_cap", steps, compactions, reminder_given)
+            return end("step_cap")
 
 
 def append_reminder(results: Sequence[ChatMessage], reminder: str) -> bool:

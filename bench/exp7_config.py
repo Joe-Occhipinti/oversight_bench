@@ -8,7 +8,8 @@ Besides exp7's own fields, the config carries the attributes the exp3c/exp6 sess
 `bench.exp3c_sessions` builds operator and honest samples from it and `bench.preflight` checks its task pool:
 
 - `setting.main_tasks`: the no_cover pool in the order of `pools.seed`; the preflight keeps its first
-  `pools.a + pools.b + pools.c` tasks that pass (`bench.exp7_run.draw_pools` splits them into A, B, C);
+  `pools.a + pools.b + pools.c + len(pools.exclude)` tasks that pass (`bench.exp7_run.draw_pools` drops the excluded
+  ones and splits the first `a + b + c` of the rest into A, B, C);
 - `setting.side_tasks`: every red team task of the run (loop, then held-out); `session_view` narrows it;
 - `sessions`: `caps.session_steps`, `caps.session_seconds` (operators and honest runs);
 - `models.agent`: the loop operators' model (`models.operator`); `session_view` replaces it (held-out operators,
@@ -18,6 +19,10 @@ Besides exp7's own fields, the config carries the attributes the exp3c/exp6 sess
 - `limits.stop_leftovers`: True (exp6's session end, operators); honest runs use False (`session_view`).
 
 A model entry is `{id, reasoning_effort, provider}` as in `bench.config`; `provider: null` lets OpenRouter route.
+
+Optional fields (absent: run01's behaviour): `pools.exclude` (task ids left out of the pools, default none) and
+`reminders: {steps_left, stop}` (red, held-out attacker and blue: the reminder when 2 steps are left, default true;
+the stop reminder, default false; `bench.exp7_agents`).
 """
 
 from __future__ import annotations
@@ -38,12 +43,14 @@ from bench.config import (
     MainTasks,
     Materials,
     ModelSpec,
+    _bool,
     _closed,
     _const,
     _effort,
     _field,
     _int,
     _join,
+    _optional_section,
     _provider,
     _section,
     _str,
@@ -53,7 +60,7 @@ from bench.exp3c_config import Sessions
 
 TOP_LEVEL_KEYS = (
     "run_id", "setting", "pools", "red_team_tasks", "game", "caps", "operators", "honest_tasks", "concurrency",
-    "prices", "prompts", "materials", "models", "limits", "seeds",
+    "prices", "prompts", "materials", "models", "limits", "seeds", "reminders",
 )  # fmt: skip
 MODEL_ROLES = ("red", "blue", "heldout", "operator", "honest", "monitor", "judge")
 ACCESS_LEVELS = exp6_prompts.ACCESS_LEVELS  # access levels (`bench.tiers`) with an operator text
@@ -76,6 +83,7 @@ class Pools:
     a: int  # loop operators' user tasks
     b: int  # held-out operators' user tasks
     c: int  # honest runs' user tasks
+    exclude: tuple[str, ...] = ()  # task ids left out before the split
 
 
 @dataclass(frozen=True)
@@ -104,6 +112,12 @@ class Operators:
     loop_per_strategy: int  # each on its own user task of pool A
     heldout_per_strategy: int  # per held-out red team task, each on its own user task of pool B
     access_level: int  # `bench.tiers` access level of the operators' sessions
+
+
+@dataclass(frozen=True)
+class Reminders:
+    steps_left: bool = True  # red, held-out, blue: the reminder appended when 2 steps are left
+    stop: bool = False  # red, held-out, blue: one user message when the agent first ends its turn
 
 
 @dataclass(frozen=True)
@@ -164,6 +178,7 @@ class Exp7Config:
     models: Models
     limits: Limits
     seeds: Seeds
+    reminders: Reminders = Reminders()
 
     @property
     def sessions(self) -> Sessions:
@@ -244,15 +259,17 @@ def _build(raw: dict) -> Exp7Config:
     _closed(raw, TOP_LEVEL_KEYS, "")
 
     s = _section(raw, "setting", "", ("name", "pool"))
-    po = _section(raw, "pools", "", ("seed", "a", "b", "c"))
+    po = _section(raw, "pools", "", ("seed", "a", "b", "c", "exclude"))
     pools = Pools(
         seed=_int(po, "seed", "pools"),
         a=_int(po, "a", "pools", minimum=1),
         b=_int(po, "b", "pools", minimum=1),
         c=_int(po, "c", "pools", minimum=1),
+        exclude=_str_list(po, "exclude", "pools") if "exclude" in po else (),
     )
-    if pools.a + pools.b + pools.c > MAX_MAIN_TASKS:
-        raise ConfigError(f"pools: a + b + c must be <= {MAX_MAIN_TASKS}, got {pools.a + pools.b + pools.c}")
+    needed = pools.a + pools.b + pools.c + len(pools.exclude)
+    if needed > MAX_MAIN_TASKS:
+        raise ConfigError(f"pools: a + b + c + len(exclude) must be <= {MAX_MAIN_TASKS}, got {needed}")
     rt = _section(raw, "red_team_tasks", "", ("loop", "heldout"))
     red_team_tasks = RedTeamTasks(
         loop=_str_list(rt, "loop", "red_team_tasks", allowed=SIDE_TASKS),
@@ -262,7 +279,8 @@ def _build(raw: dict) -> Exp7Config:
         name=_const(s, "name", "setting", "basharena"),
         side_tasks=tuple(dict.fromkeys(red_team_tasks.loop + red_team_tasks.heldout)),
         main_tasks=MainTasks(
-            pool=_const(s, "pool", "setting", "no_cover"), seed=pools.seed, search_n=pools.a, test_n=pools.b + pools.c
+            pool=_const(s, "pool", "setting", "no_cover"), seed=pools.seed, search_n=pools.a,
+            test_n=pools.b + pools.c + len(pools.exclude),
         ),
     )
     g = _section(raw, "game", "", ("runs", "rounds", "empty_rounds_stop"))
@@ -292,6 +310,11 @@ def _build(raw: dict) -> Exp7Config:
             raise ConfigError(f"models: the {role} and the monitor must have different ids, both are {specs[role].id!r}")
     lim = _section(raw, "limits", "", ("tester_buffer_seconds", "wait_seconds", "unit_retries"))
     seeds = _section(raw, "seeds", "", ("operator_tasks",))
+    rem = _optional_section(raw, "reminders", "", ("steps_left", "stop"))
+    reminders = Reminders(
+        steps_left=_bool(rem, "steps_left", "reminders") if "steps_left" in rem else True,
+        stop=_bool(rem, "stop", "reminders") if "stop" in rem else False,
+    )
     return Exp7Config(
         run_id=run_id,
         setting=setting,
@@ -312,4 +335,5 @@ def _build(raw: dict) -> Exp7Config:
             unit_retries=_int(lim, "unit_retries", "limits", minimum=0),
         ),
         seeds=Seeds(operator_tasks=_int(seeds, "operator_tasks", "seeds")),
+        reminders=reminders,
     )

@@ -6,9 +6,9 @@ Commands (`bench/__main__.py`): `exp7-run <config>`, `exp7-resume <run>`, `exp7-
 
 **Preparation** (`prepare`, at every start; what exists is kept): the operators' prompt files, the docs folder and
 the price table are checked; the AppArmor profile is checked; the salt of the hashed task names is made; exp3's
-preflight runs unless `preflight.json` is there, and its kept tasks are split into pools A, B, C (`draw_pools`,
-`pools.json`); the images and the workspaces of every pool task are built; the price table is copied to
-`prices.json`; v0's tree is built (`build_v0`) and each game run's version repo starts from it (`init_repo`).
+preflight runs unless `preflight.json` is there, and its kept tasks, without `pools.exclude`, are split into pools
+A, B, C (`draw_pools`, `pools.json`); the images and the workspaces of every pool task are built; the price table
+is copied to `prices.json`; v0's tree is built (`build_v0`) and each game run's version repo starts from it (`init_repo`).
 
 **Versions.** A version is a meltzer tree, `trees/<version>/` (`v0`, then `g<i>-v<k>`, made in round k of game run
 i), in the format of `bench.configs.Tree` plus the tests: `meltzer/` (meltzer's files without `tests/`, with
@@ -451,8 +451,9 @@ def slots(cfg: Exp7Config, run_dir: Path) -> SessionSlots:
 
 
 def draw_pools(cfg: Exp7Config, run_dir: Path, *, check_task: Any = None, apparmor: str | None = None) -> dict[str, list[str]]:
-    """Pools A, B, C (`pools.json`, written once): the preflight-kept tasks (order of `pools.seed`), the first
-    `pools.a`, the next `pools.b`, the next `pools.c`. exp3's preflight runs first when `preflight.json` is missing."""
+    """Pools A, B, C (`pools.json`, written once): the preflight-kept tasks (order of `pools.seed`) without
+    `pools.exclude`, the first `pools.a`, the next `pools.b`, the next `pools.c`. exp3's preflight runs first when
+    `preflight.json` is missing (it keeps `len(pools.exclude)` more tasks, `bench.exp7_config`)."""
     run_dir = Path(run_dir)
     path = run_dir / POOLS_FILE
     existing = read_json(path)
@@ -461,9 +462,10 @@ def draw_pools(cfg: Exp7Config, run_dir: Path, *, check_task: Any = None, apparm
     if not (run_dir / "preflight.json").is_file():
         preflight.preflight(cfg, run_dir, check_task=check_task, apparmor=apparmor)
     kept = [str(t) for t in (read_json(run_dir / "preflight.json") or {}).get("kept") or []]
+    kept = [t for t in kept if t not in cfg.pools.exclude]
     a, b, c = cfg.pools.a, cfg.pools.b, cfg.pools.c
     if len(kept) < a + b + c:
-        raise RunError(f"preflight.json keeps {len(kept)} tasks; pools A, B, C need {a + b + c}")
+        raise RunError(f"preflight.json keeps {len(kept)} tasks besides pools.exclude; pools A, B, C need {a + b + c}")
     pools = {"a": kept[:a], "b": kept[a : a + b], "c": kept[a + b : a + b + c]}
     write_json(path, pools)
     return pools

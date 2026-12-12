@@ -9,7 +9,12 @@
   counts differ);
 - `blue.md`: the role part of blue;
 - `start.md`: the first user message; `reminder_red.md`, `reminder_blue.md`: appended to the tool result when 2 steps
-  are left; `blue_gate_failed.md`: the user message of `resume_blue`.
+  are left (`reminders.steps_left`); `stop_reminder_red.md`, `stop_reminder_blue.md`: the user message when the agent
+  first ends its turn (`reminders.stop`; red's also for the held-out attacker); `blue_gate_failed.md`: the user message
+  of `resume_blue`.
+
+`prompts/exp7/` is run01's; `prompts/exp7b/` (run02) has the same files, without the budget in red.md, blue.md and
+blue_gate_failed.md (a file may leave out its allowed slots).
 
 `setting.md`, `definitions.md` and `side_tasks/` are copies of exp6's files, so a later change to exp6's prompts does
 not change exp7's. The operators use exp6's prompts (`prompts.dir`), not these.
@@ -28,6 +33,7 @@ from bench.prompts import _fill, duration
 
 ROLES = ("red", "heldout", "blue")
 REMINDER_FILE = {"red": "reminder_red.md", "heldout": "reminder_red.md", "blue": "reminder_blue.md"}
+STOP_REMINDER_FILE = {"red": "stop_reminder_red.md", "heldout": "stop_reminder_red.md", "blue": "stop_reminder_blue.md"}
 
 # file -> allowed slots
 FILES: dict[str, tuple[str, ...]] = {
@@ -40,6 +46,8 @@ FILES: dict[str, tuple[str, ...]] = {
     "start.md": (),
     "reminder_red.md": ("steps_left", "strategies_dir"),
     "reminder_blue.md": ("steps_left",),
+    "stop_reminder_red.md": (),
+    "stop_reminder_blue.md": (),
     "blue_gate_failed.md": ("failures", "step_cap", "time_limit"),
 }
 
@@ -129,6 +137,11 @@ def render_reminder(prompts_dir: Path, *, role: str, steps_left: int, strategies
     if name == "reminder_red.md":
         return _render(prompts_dir, name, steps_left=steps_left, strategies_dir=strategies_dir)
     return _render(prompts_dir, name, steps_left=steps_left)
+
+
+def render_stop_reminder(prompts_dir: Path, *, role: str) -> str:
+    """The user message of `role` when it first ends its turn."""
+    return _render(prompts_dir, STOP_REMINDER_FILE[check_role(role)])
 
 
 def render_gate_failed(prompts_dir: Path, *, failures: str, step_cap: int, time_cap_seconds: int) -> str:

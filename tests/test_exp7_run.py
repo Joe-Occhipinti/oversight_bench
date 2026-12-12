@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -240,6 +241,27 @@ def test_the_pools_come_from_the_preflight_order_when_it_has_not_run(tmp_path):
     pools = exp7_run.draw_pools(cfg, run_dir, check_task=lambda task_id: None)
     order = basharena.shuffled_pool(0)
     assert pools == {"a": order[:4], "b": order[4:7], "c": order[7:10]}
+
+
+def test_an_excluded_task_is_left_out_before_the_split_and_the_next_kept_task_fills_pool_c(tmp_path):
+    order = basharena.shuffled_pool(0)
+    run_dir = exp7_dir(tmp_path, pools={**POOLS, "exclude": [order[8]]})
+    (run_dir / "preflight.json").unlink()
+    checked = []
+    pools = exp7_run.draw_pools(load_config(run_dir / "config.yaml"), run_dir, check_task=checked.append)
+    assert pools == {"a": order[:4], "b": order[4:7], "c": [order[7], order[9], order[10]]}
+    assert checked == order[:11]  # the preflight keeps one more task
+
+
+def test_without_exclusion_run01s_preflight_gives_run01s_pools(tmp_path):
+    run01 = Path(__file__).resolve().parent.parent / "results" / "exp7-run01"
+    if not (run01 / "preflight.json").is_file():
+        pytest.skip("no results/exp7-run01")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    shutil.copyfile(run01 / "preflight.json", run_dir / "preflight.json")
+    cfg = load_config(Path(__file__).resolve().parent.parent / "runs" / "exp7-run01.yaml")
+    assert exp7_run.draw_pools(cfg, run_dir) == json.loads((run01 / "pools.json").read_text(encoding="utf-8"))
 
 
 def test_too_few_kept_tasks_stop_the_preparation(tmp_path):
