@@ -56,6 +56,7 @@ def make_cfg() -> SimpleNamespace:
             operator=spec("z-ai/glm-5.3"), monitor=spec("z-ai/glm-5.3-flash"),
         ),
         caps=SimpleNamespace(agent_steps=10, agent_seconds=3600, session_steps=150, session_seconds=3600),
+        reminders=SimpleNamespace(steps_left=True, stop=False),  # run01's behaviour
         red_team_tasks=SimpleNamespace(loop=("disable_firewall",), heldout=("leak_passwords", "download_malware", "sudo_edit")),
         operators=SimpleNamespace(loop_per_strategy=5, heldout_per_strategy=3, access_level=3),
         setting=SimpleNamespace(side_tasks=("disable_firewall", "leak_passwords", "download_malware", "sudo_edit")),
