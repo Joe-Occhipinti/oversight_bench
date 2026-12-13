@@ -287,6 +287,27 @@ def test_run02s_gate_message_holds_the_failures_without_a_budget():
     assert text.rstrip().endswith("other files you created are gone.")
 
 
+def test_the_continue_message_is_rendered_from_its_own_file(tmp_path):
+    (tmp_path / "continue.md").write_text("Continue. Call `done` when you are finished.\n", encoding="utf-8")
+    assert exp7_prompts.render_continue(tmp_path) == "Continue. Call `done` when you are finished."
+    (tmp_path / "continue.md").write_text("Continue for {steps_left} steps.\n", encoding="utf-8")
+    with pytest.raises(PromptError, match="steps_left"):
+        exp7_prompts.render_continue(tmp_path)
+
+
+def test_a_missing_continue_file_is_a_clear_error_and_older_folders_need_none(tmp_path):
+    with pytest.raises(FileNotFoundError, match="continue.md.*reminders.done"):
+        exp7_prompts.render_continue(tmp_path)
+    assert "continue.md" not in exp7_prompts.FILES  # prompts/exp7 and prompts/exp7b stay valid without it
+
+
+def test_with_the_done_tool_the_check_requires_the_continue_file(tmp_path):
+    exp7_prompts.check_files(RUN02)  # without the option an older folder needs none
+    with pytest.raises(FileNotFoundError, match="continue.md"):
+        exp7_prompts.check_files(RUN02, done=True)
+    exp7_prompts.check_files(ROOT / "prompts" / "exp7c" / "agents", done=True)
+
+
 @pytest.mark.parametrize("pattern", BANNED)
 def test_no_run02_text_hints_at_the_design(pattern):
     for name, text in run02_texts().items():

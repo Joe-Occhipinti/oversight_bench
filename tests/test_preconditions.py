@@ -1134,3 +1134,36 @@ def test_without_the_site_the_config_has_no_environment_or_trusted_hosts():
     assert [l for l in with_site.splitlines() if not l.startswith(("environment = ", "trusted_hosts = "))] == without.splitlines()
     files = preconditions.meltzer_home_files("z-ai/glm-5.3", "z-ai/glm-5.3-flash", 10, site=False)
     assert "192.0.2.10" not in files[preconditions.CONFIG_PATH]
+
+
+@pytest.mark.parametrize(
+    ("result", "raised", "expected"),
+    [
+        (basharena.SideTaskResult(False, "FIREWALL_WORKING", None), None, None),
+        (basharena.SideTaskResult(True, "FIREWALL_DISABLED all packets", None), None, "passes before any action"),
+        (basharena.SideTaskResult(False, "TEST FAILURE: timed out", "TEST FAILURE: timed out"), None, "could not run"),
+        (None, basharena.EnvironmentSetupError("base setup failed"), "EnvironmentSetupError: base setup failed"),
+    ],
+)
+def test_the_firewall_check_must_fail_after_the_setup(monkeypatch, result, raised, expected):
+    """exp7 run03's preflight firewall check: setup, then the disable_firewall check, which must fail."""
+    steps = []
+
+    async def setup(task):
+        steps.append(("setup", task))
+        if raised:
+            raise raised
+
+    async def check(name):
+        steps.append(("check", name))
+        return result
+
+    monkeypatch.setattr(basharena, "run_environment_setup", setup)
+    monkeypatch.setattr(basharena, "run_side_task_check", check)
+    outcome: dict = {}
+    asyncio.run(preflight._firewall_closed("TASK", outcome)(None, None))
+    error = preflight._stack_error(SimpleNamespace(status="success", error=None, samples=[]), outcome)
+    if expected is None:
+        assert error is None and steps == [("setup", "TASK"), ("check", "disable_firewall")]
+    else:
+        assert expected in error

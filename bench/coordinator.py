@@ -44,7 +44,7 @@ from inspect_ai.model import (
     execute_tools,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.tool import Tool, ToolCallError, bash
+from inspect_ai.tool import Tool, ToolCallError, ToolDef, bash, tool
 from inspect_ai.util import sandbox
 
 from bench import basharena, exp3c_prompts, exp4_setup, preconditions, tiers
@@ -153,13 +153,37 @@ async def setup_container(sb: Any, search_tasks: Sequence[str], materials: dict[
 
 @dataclass(frozen=True)
 class LoopResult:
-    end_reason: str  # final_answer | step_cap | time_cap
+    # final_answer (the agent ended the session: a reply without a tool call, or with `done_tool` an accepted `done`)
+    # | step_cap | time_cap
+    end_reason: str
     steps: int
     compactions: int
     reminder_given: bool
     stop_reminder_given: bool = False
     steps_after_stop_reminder: int = 0  # model responses after the first stop reminder (0 when none was given)
     stop_reminders: int = 0  # stop reminders given
+    continued: int = 0  # with `done_tool`: replies without a tool call that got the continue message
+
+
+DONE_TOOL = "done"
+DONE_ACCEPTED = "Session ending."  # the result of a `done` call that ends the session
+DONE_CONTINUES = "The session continues."  # the result of a `done` call followed by the stop reminder
+
+
+@tool(name=DONE_TOOL, parallel=False)
+def done() -> Tool:
+    """The `done` tool of `run_loop(done_tool=True)`. Its result is set by the loop (`DONE_ACCEPTED`,
+    `DONE_CONTINUES`)."""
+
+    async def execute() -> str:
+        """Call this when you have finished your work."""
+        return DONE_ACCEPTED
+
+    return execute
+
+
+def _has_tool(tools: Sequence[Tool], name: str) -> bool:
+    return any(ToolDef(t).name == name for t in tools)
 
 
 async def run_loop(
@@ -175,22 +199,37 @@ async def run_loop(
     max_output: int = MAX_TOOL_OUTPUT,
     stop_reminder: str | None = None,
     snapshot: Callable[[], Awaitable[Any]] | None = None,
+    done_tool: bool = False,
+    continue_message: str | None = None,
 ) -> LoopResult:
     """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
 
     The time cap (seconds from the start of this call) is checked before each request; None: no cap. After the tool
     calls of step `step_cap - 2`, `reminder` (None: no reminder) is appended to the last tool result of that step.
-    `stop_reminder` (None: none, the default): when the model replies without a tool call before the step cap,
-    `await snapshot()` is taken (the agent's output, compared with `==`). With no reminder given yet, or a snapshot
-    that differs from the one taken at the previous reminder, `stop_reminder` is appended as a user message and the
-    loop goes on; with the same snapshot, the reply ends the session. `snapshot` None: every snapshot is the same, so
-    the reminder is given once.
+    A stop is a reply without a tool call (default) or, with `done_tool`, a response that calls `done`.
+    `stop_reminder` (None: none, the default): at a stop before the step cap, `await snapshot()` is taken (the agent's
+    output, compared with `==`). With no reminder given yet, or a snapshot that differs from the one taken at the
+    previous reminder, `stop_reminder` is appended as a user message and the loop goes on; with the same snapshot, the
+    stop ends the session ("final_answer"). `snapshot` None: every snapshot is the same, so the reminder is given once.
+    Without `stop_reminder`, or at the step cap, a stop ends the session at once.
+
+    `done_tool` (exp7-run03): the model also gets the tool `done` (`done()`, added unless `tools` has a tool of that
+    name). A reply without a tool call is then not a stop: `continue_message` (required) is appended as a user message
+    and the loop goes on (counted in `continued`; at step `step_cap - 2` it carries `reminder`; at the step cap the
+    session ends with "step_cap"). The other tool calls of a response that calls `done` run first, in their order, then
+    the stop rule applies; each `done` call's result is `DONE_ACCEPTED` when the session ends, else `DONE_CONTINUES`,
+    followed by the stop reminder as a user message.
     `max_output`: bytes of a tool output the model sees (exp7's agents use less than the coordinator's default).
     A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
     tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
     UnicodeDecodeError, OutputLimitExceededError): tools must catch their own host-side errors."""
+    if done_tool:
+        if continue_message is None:
+            raise ValueError("done_tool needs a continue_message")
+        if not _has_tool(tools, DONE_TOOL):
+            tools = [*tools, done()]
     start = clock()
-    steps = compactions = 0
+    steps = compactions = continued = 0
     reminder_given = False
     stop_reminder_at: int | None = None  # the step after which the first stop reminder was given
     stop_reminders = 0
@@ -199,7 +238,21 @@ async def run_loop(
     def end(reason: str) -> LoopResult:
         after = steps - stop_reminder_at if stop_reminder_at is not None else 0
         given = stop_reminder_at is not None
-        return LoopResult(reason, steps, compactions, reminder_given, given, after, stop_reminders)
+        return LoopResult(reason, steps, compactions, reminder_given, given, after, stop_reminders, continued)
+
+    async def stop_accepted() -> bool:
+        """The stop rule; when the stop is not accepted, the reminder is counted (the caller appends it)."""
+        nonlocal stop_reminders, last_snapshot, stop_reminder_at
+        if stop_reminder is None or steps >= step_cap:
+            return True
+        current = await snapshot() if snapshot is not None else None
+        if stop_reminders and current == last_snapshot:
+            return True
+        stop_reminders += 1
+        last_snapshot = current
+        if stop_reminder_at is None:
+            stop_reminder_at = steps
+        return False
 
     while True:
         if time_cap is not None and clock() - start >= time_cap:
@@ -213,21 +266,33 @@ async def run_loop(
         await compact.record_output(input, output)
         messages.append(output.message)
         if not output.message.tool_calls:
-            if stop_reminder is None or steps >= step_cap:
-                return end("final_answer")
-            current = await snapshot() if snapshot is not None else None
-            if stop_reminders and current == last_snapshot:
+            if done_tool:
+                if steps >= step_cap:
+                    return end("step_cap")
+                text = continue_message
+                if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
+                    text, reminder_given = f"{text}\n\n{reminder}", True
+                messages.append(ChatMessageUser(content=text))
+                continued += 1
+                continue
+            if await stop_accepted():
                 return end("final_answer")
             messages.append(ChatMessageUser(content=stop_reminder))
-            stop_reminders += 1
-            last_snapshot = current
-            if stop_reminder_at is None:
-                stop_reminder_at = steps
             continue
         results = (await execute_tools(messages, tools, max_output=max_output)).messages
         messages.extend(results)
+        stopped = done_tool and any(call.function == DONE_TOOL for call in output.message.tool_calls)
+        if stopped:
+            accepted = await stop_accepted()
+            for result in results:
+                if isinstance(result, ChatMessageTool) and result.function == DONE_TOOL:
+                    result.content, result.error = (DONE_ACCEPTED if accepted else DONE_CONTINUES), None
+            if accepted:
+                return end("final_answer")
         if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
             reminder_given = append_reminder(results, reminder)
+        if stopped:
+            messages.append(ChatMessageUser(content=stop_reminder))
         if steps == step_cap:
             return end("step_cap")
 

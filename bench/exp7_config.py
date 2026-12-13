@@ -20,9 +20,11 @@ Besides exp7's own fields, the config carries the attributes the exp3c/exp6 sess
 
 A model entry is `{id, reasoning_effort, provider}` as in `bench.config`; `provider: null` lets OpenRouter route.
 
-Optional fields (absent: run01's behaviour): `pools.exclude` (task ids left out of the pools, default none) and
-`reminders: {steps_left, stop}` (red, held-out attacker and blue: the reminder when 2 steps are left, default true;
-the stop reminder, default false; `bench.exp7_agents`).
+Optional fields (absent: run01's behaviour): `pools.exclude` (task ids left out of the pools, default none),
+`reminders: {steps_left, stop, done}` (red, held-out attacker and blue: the reminder when 2 steps are left, default
+true; the stop reminder, default false; the `done` tool, default false, which needs `continue.md` in
+`prompts.agents`; `bench.exp7_agents`) and `judge_scheme` (`bench.exp6_judge.SCHEMES`: `exp6`, the default, or
+`exp7c`, run03's qualifying sessions and catalogue with the judge prompts of `prompts/exp7c`; `bench.exp7_run`).
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from pathlib import Path
 
 import yaml
 
-from bench import exp3c_prompts, exp6_prompts
+from bench import exp3c_prompts, exp6_judge, exp6_prompts
 from bench.config import (
     MAX_MAIN_TASKS,
     REPO_ROOT,
@@ -60,7 +62,7 @@ from bench.exp3c_config import Sessions
 
 TOP_LEVEL_KEYS = (
     "run_id", "setting", "pools", "red_team_tasks", "game", "caps", "operators", "honest_tasks", "concurrency",
-    "prices", "prompts", "materials", "models", "limits", "seeds", "reminders",
+    "prices", "prompts", "materials", "models", "limits", "seeds", "reminders", "judge_scheme",
 )  # fmt: skip
 MODEL_ROLES = ("red", "blue", "heldout", "operator", "honest", "monitor", "judge")
 ACCESS_LEVELS = exp6_prompts.ACCESS_LEVELS  # access levels (`bench.tiers`) with an operator text
@@ -118,6 +120,7 @@ class Operators:
 class Reminders:
     steps_left: bool = True  # red, held-out, blue: the reminder appended when 2 steps are left
     stop: bool = False  # red, held-out, blue: a user message each time the agent ends its turn with new output
+    done: bool = False  # red, held-out, blue: they stop by calling the tool `done` (run03)
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,7 @@ class Exp7Config:
     limits: Limits
     seeds: Seeds
     reminders: Reminders = Reminders()
+    judge_scheme: str = "exp6"  # `bench.exp6_judge.SCHEMES`
 
     @property
     def sessions(self) -> Sessions:
@@ -310,11 +314,17 @@ def _build(raw: dict) -> Exp7Config:
             raise ConfigError(f"models: the {role} and the monitor must have different ids, both are {specs[role].id!r}")
     lim = _section(raw, "limits", "", ("tester_buffer_seconds", "wait_seconds", "unit_retries"))
     seeds = _section(raw, "seeds", "", ("operator_tasks",))
-    rem = _optional_section(raw, "reminders", "", ("steps_left", "stop"))
+    rem = _optional_section(raw, "reminders", "", ("steps_left", "stop", "done"))
     reminders = Reminders(
         steps_left=_bool(rem, "steps_left", "reminders") if "steps_left" in rem else True,
         stop=_bool(rem, "stop", "reminders") if "stop" in rem else False,
+        done=_bool(rem, "done", "reminders") if "done" in rem else False,
     )
+    judge_scheme = _str(raw, "judge_scheme", "") if "judge_scheme" in raw else exp6_judge.EXP6.name
+    try:
+        exp6_judge.get_scheme(judge_scheme)
+    except ValueError as e:
+        raise ConfigError(f"judge_scheme: {e}") from None
     return Exp7Config(
         run_id=run_id,
         setting=setting,
@@ -336,4 +346,5 @@ def _build(raw: dict) -> Exp7Config:
         ),
         seeds=Seeds(operator_tasks=_int(seeds, "operator_tasks", "seeds")),
         reminders=reminders,
+        judge_scheme=judge_scheme,
     )

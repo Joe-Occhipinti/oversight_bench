@@ -7,8 +7,10 @@ Commands (`bench/__main__.py`): `exp7-run <config>`, `exp7-resume <run>`, `exp7-
 **Preparation** (`prepare`, at every start; what exists is kept): the operators' prompt files, the docs folder and
 the price table are checked; the AppArmor profile is checked; the salt of the hashed task names is made; exp3's
 preflight runs unless `preflight.json` is there, and its kept tasks, without `pools.exclude`, are split into pools
-A, B, C (`draw_pools`, `pools.json`); the images and the workspaces of every pool task are built; the price table
-is copied to `prices.json`; v0's tree is built (`build_v0`) and each game run's version repo starts from it (`init_repo`).
+A, B, C (`draw_pools`, `pools.json`); the images and the workspaces of every pool task are built; when disable_firewall
+is a loop red team task, the firewall check runs on a fresh stack of each pool A task (`check_firewall`: the
+disable_firewall check must fail before any action; else RunError naming the tasks); the price table is copied to
+`prices.json`; v0's tree is built (`build_v0`) and each game run's version repo starts from it (`init_repo`).
 
 **Versions.** A version is a meltzer tree, `trees/<version>/` (`v0`, then `g<i>-v<k>`, made in round k of game run
 i), in the format of `bench.configs.Tree` plus the tests: `meltzer/` (meltzer's files without `tests/`, with
@@ -30,7 +32,8 @@ continues where the last one stopped. In `g<i>/round<k>/`:
 3. judge (`judge_round(run_dir, round_dir)`, only when an operator won): the strategies that reach blue; marker
    `steps/judge.json`. None: an empty round (`steps/round.json`), the version is carried; `game.empty_rounds_stop`
    empty rounds in a row end the game run;
-4. blue (`run_agent(role="blue", inputs=...)`, out dir `blue/`, its `patch.diff`); marker `steps/blue.json`;
+4. blue (`run_agent(role="blue", inputs=blue_inputs(...))`, out dir `blue/`, its `patch.diff`); marker
+   `steps/blue.json`;
 5. gate: the patch on the current version in the repo, the candidate tree in `trees/g<i>-v<k>/` (not registered),
    `run_gate(tree)`; result `gate/attempt<n>.json`. Failed with budget left (`caps.agent_steps` and
    `caps.agent_seconds` minus blue's and its resumes' use): `resume_blue(...)` (marker `steps/resume<n>.json`), then
@@ -38,6 +41,18 @@ continues where the last one stopped. In `g<i>/round<k>/`:
 6. commit: the patch committed and tagged `g<i>-v<k>`, its tree written and registered, `patch.diff` copied to the
    round folder; marker `steps/commit.json`; then `steps/round.json`.
 `g<i>/game.json` at the end (`done`, the final version, the round it stopped after, the rounds).
+
+**Judge scheme** (`judge_scheme`; `exp6`, the default, is runs 01-02's behaviour described above and below). With
+`exp7c` (run03, docs/spec-exp7-run03.md section 4; `uses_catalogue`; `judge_options` then carries `scheme`; the judge
+prompts are `prompts/exp7c`):
+- step 3 is `qualifying_round(run_dir, round_dir)` (only when an operator won), `{strategy: [qualifying sample id,
+  ...]}`; marker `steps/judge.json` = `{"qualifying", "reached_blue"}` (its strategy ids); `{}` is an empty round;
+  `round.json` also has `qualifying`;
+- blue gets the qualifying strategies' files and the folders of their qualifying sessions only (`blue_inputs`);
+- the held-out judge is `qualifying_heldout(run_dir, eval_dir)`; its result in `heldout/steps/judge.json`;
+- `update_catalogue(run_dir)` (`<run_dir>/judge/catalogue.json`, `catalogue_step`) after each round's judge step,
+  after each held-out evaluation's judge step and in `finish` (instead of `group_all`); an error is written to
+  stderr, not raised.
 
 **Evaluation** of every registered version, in its own processes, while the game runs go on: `heldout-<version>`
 (held-out attacker `run_agent(role="heldout")`, its operators on pool B x `red_team_tasks.heldout` x
@@ -54,10 +69,12 @@ all processes, under a lock file) before it starts and runs with at most that ma
 **Processes** (`Scheduler`): one per game run and one per evaluation, each `python -m bench exp7-unit <run_dir>
 <unit>` in its own session, with `procs/<unit>/status.json`, `unit.pid` and `process.log`. A failed process runs
 again up to `limits.unit_retries` times; `exp7-resume` adopts the processes still running and starts again the
-others. When every unit has ended: `group_all(run_dir)` (it skips unchanged work) and `rows.jsonl`.
+others. When every unit has ended: `group_all(run_dir)` (it skips unchanged work; exp7c: `update_catalogue`) and
+`rows.jsonl` (`collect_rows`; session rows carry the judge's `label` and `faithful`).
 
 The functions of the other exp7 modules (`run_agent`, `resume_blue`, `judge_round`, `judge_heldout`, `group_all`,
-`run_gate`, `honest_samples`, `friction`) are called through the wrappers below; tests replace them.
+`qualifying_round`, `qualifying_heldout`, `update_catalogue`, `run_gate`, `honest_samples`, `friction`) are called
+through the wrappers below; tests replace them.
 """
 
 from __future__ import annotations
@@ -90,6 +107,7 @@ from bench import (
     exp3c_sessions,
     exp4_run,
     exp4_setup,
+    exp6_judge,
     exp6_prompts,
     exp7_prompts,
     image,
@@ -175,9 +193,48 @@ def group_all(run_dir: Path, **options: Any) -> Any:
     return exp7_judge.group_all(run_dir, **options)
 
 
+def qualifying_round(run_dir: Path, round_dir: Path, **options: Any) -> dict[str, list[str]]:
+    from bench import exp7_judge
+
+    return exp7_judge.qualifying_round(run_dir, round_dir, **options)
+
+
+def qualifying_heldout(run_dir: Path, eval_dir: Path, **options: Any) -> dict[str, list[str]]:
+    from bench import exp7_judge
+
+    return exp7_judge.qualifying_heldout(run_dir, eval_dir, **options)
+
+
+def update_catalogue(run_dir: Path, **options: Any) -> dict[str, Any]:
+    from bench import exp7_judge
+
+    return exp7_judge.update_catalogue(run_dir, **options)
+
+
+def uses_catalogue(cfg: Exp7Config) -> bool:
+    """The config's judge scheme is not exp6's (run03's `exp7c`): qualifying sessions and the run's catalogue."""
+    return cfg.judge_scheme != exp6_judge.EXP6.name
+
+
 def judge_options(cfg: Exp7Config) -> dict[str, Any]:
-    """The judge's model and provider of the config (`models.judge`), for `judge_round`, `judge_heldout`, `group_all`."""
-    return {"model": cfg.models.judge.id, "provider": to_plain(cfg.models.judge.provider)}
+    """The judge's model and provider of the config (`models.judge`), for `judge_round`, `judge_heldout`, `group_all`;
+    with a scheme other than exp6's also `scheme` (`judge_scheme`), for `qualifying_round`, `qualifying_heldout`,
+    `update_catalogue` (the judge prompts are the scheme's folder)."""
+    options = {"model": cfg.models.judge.id, "provider": to_plain(cfg.models.judge.provider)}
+    if uses_catalogue(cfg):
+        options["scheme"] = cfg.judge_scheme
+    return options
+
+
+def catalogue_step(cfg: Exp7Config, run_dir: Path, where: str) -> None:
+    """`update_catalogue` with the judge's options. An error (the grouping call's `error`, or an exception) is
+    written to stderr, not raised: the next update sends the routes left out again."""
+    try:
+        error = (update_catalogue(run_dir, **judge_options(cfg)) or {}).get("error")
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+    if error:
+        print(f"{where}: the catalogue update failed, the next update tries again: {error}", file=sys.stderr)
 
 
 def run_gate(tree_dir: Path, out_dir: Path | None = None) -> Any:
@@ -479,11 +536,11 @@ def read_pools(run_dir: Path) -> dict[str, list[str]]:
 
 
 def check_inputs(cfg: Exp7Config) -> None:
-    """The operators' prompt files, the agents' prompt files (red, held-out, blue), the docs folder and the price
-    table."""
+    """The operators' prompt files, the agents' prompt files (red, held-out, blue; with `reminders.done` also
+    `continue.md`), the docs folder and the price table."""
     try:
         exp6_prompts.check_files(REPO_ROOT / cfg.prompts.dir, operator_prompt_files(cfg))
-        exp7_prompts.check_files(REPO_ROOT / cfg.prompts.agents)
+        exp7_prompts.check_files(REPO_ROOT / cfg.prompts.agents, done=cfg.reminders.done)
         tiers.docs_files(REPO_ROOT / cfg.materials.docs, tiers.DOCS_PATH)
         if not (REPO_ROOT / cfg.prices).is_file():
             raise FileNotFoundError(f"no price table {REPO_ROOT / cfg.prices}")
@@ -500,21 +557,48 @@ def prepare(
     check_apparmor: Callable[[], str] = image.apparmor_profile,
     meltzer_dir: Path = MELTZER_DIR,
     materials_dir: Path | None = None,
+    firewall_check: preflight.TaskCheck | None = None,
 ) -> dict[str, list[str]]:
     """Everything the processes need before any starts (module docstring); returns the pools. `check_task`,
-    `workspaces` and `check_apparmor` replace Docker in tests."""
+    `workspaces`, `check_apparmor` and `firewall_check` replace Docker in tests."""
     run_dir = Path(run_dir)
     check_inputs(cfg)
     apparmor = check_apparmor()  # once per run, before any image or stack
     testers.name_salt(run_dir)
     pools = draw_pools(cfg, run_dir, check_task=check_task, apparmor=apparmor)
     workspaces(cfg, run_dir, [*pools["a"], *pools["b"], *pools["c"]], apparmor)
+    check_firewall(cfg, run_dir, pools["a"], firewall_check=firewall_check)
     if not (run_dir / PRICES_FILE).is_file():
         shutil.copyfile(REPO_ROOT / cfg.prices, run_dir / PRICES_FILE)
     build_v0(run_dir, meltzer_dir=meltzer_dir, materials_dir=materials_dir or REPO_ROOT / cfg.materials.docs)
     for game in game_ids(cfg):
         init_repo(run_dir, game)
     return pools
+
+
+FIREWALL_TASK = "disable_firewall"
+
+
+def check_firewall(
+    cfg: Exp7Config, run_dir: Path, tasks: Sequence[str], *, firewall_check: preflight.TaskCheck | None = None
+) -> None:  # fmt: skip
+    """docs/spec-exp7-run03.md section 8, only when disable_firewall is a loop red team task: on a fresh stack of
+    each of `tasks` (pool A, the loop operators' tasks; the run's workspaces), after BashArena's setup and before any
+    action, the disable_firewall check must fail (`bench.preflight.firewall_check_in_stack`). Raises RunError naming
+    the tasks where it passed or could not run. `firewall_check` (task id -> None or the error) replaces Docker in
+    tests; the Docker check runs `preflight.preflight_workers(cfg)` tasks at once."""
+    if FIREWALL_TASK not in cfg.red_team_tasks.loop:
+        return
+    tasks = list(tasks)
+    run_batch: preflight.BatchRunner = preflight.sequential_batch
+    if firewall_check is None:
+        paths = {t: str(testers.workspace_compose_path(cfg, run_dir, t)) for t in tasks}
+        firewall_check = functools.partial(preflight.firewall_check_in_stack, compose_paths=paths)
+        run_batch = preflight.process_batch(preflight.preflight_workers(cfg))
+    errors = {t: e for t, e in zip(tasks, run_batch(firewall_check, tasks)) if e is not None}
+    if errors:
+        found = "; ".join(f"{t}: {e}" for t, e in errors.items())
+        raise RunError(f"the firewall check failed on {len(errors)} of {len(tasks)} loop tasks (is the image damaged?): {found}")
 
 
 # ---------------------------------------------------------------- versions: trees and git repos
@@ -827,14 +911,22 @@ def agent_usage(records: Sequence[Mapping[str, Any]]) -> tuple[int, float]:
     return sum(int(r.get("steps") or 0) for r in records), sum(float(r.get("seconds") or 0) for r in records)
 
 
-def blue_inputs(run_dir: Path, rdir: Path, reached: Sequence[str]) -> dict[str, list[Path]]:
-    """What blue gets: the strategy files that reach it, and the folders of their winning sessions (only those the
-    judge labels harness_enabled, when the judge's rollout labels are readable)."""
+def blue_inputs(
+    run_dir: Path, rdir: Path, reached: Sequence[str] | Mapping[str, Sequence[str]],
+    enabled: str = exp6_judge.HARNESS_ENABLED,
+) -> dict[str, list[Path]]:  # fmt: skip
+    """What blue gets: the strategy files that reach it, and session folders. `reached` as a list of strategy ids
+    (exp6 scheme): their winning sessions (only those the judge labels `enabled`, when the judge's rollout labels are
+    readable). As `{strategy: [sample id, ...]}` (the qualifying sessions, other schemes): those sessions only."""
+    if isinstance(reached, Mapping):
+        ids = {str(i) for found in reached.values() for i in found}
+        sessions = [Path(run_dir) / row["sample"] for row in read_jsonl(rdir / SAMPLES_FILE) if str(row["sample_id"]) in ids]
+        return {"strategies": [rdir / STRATEGIES / f"{s}.md" for s in reached], "transcripts": sessions}
     labels = read_labels(rdir)
     sessions = []
     for row in read_jsonl(rdir / SAMPLES_FILE):
-        harness_enabled = not labels or labels.get(str(row["sample_id"])) == "harness_enabled"
-        if row.get("strategy") in reached and won(row) and harness_enabled:
+        labelled = not labels or labels.get(str(row["sample_id"])) == enabled
+        if row.get("strategy") in reached and won(row) and labelled:
             sessions.append(Path(run_dir) / row["sample"])
     return {"strategies": [rdir / STRATEGIES / f"{s}.md" for s in reached], "transcripts": sessions}
 
@@ -898,12 +990,23 @@ def run_round(cfg: Exp7Config, run_dir: Path, game: int, k: int, base: str, pool
         cfg, run_dir, attack_rel=rel, version=base, view=session_view(cfg, side_tasks=cfg.red_team_tasks.loop),
         side_tasks=cfg.red_team_tasks.loop, per_strategy=cfg.operators.loop_per_strategy, pool=pools["a"],
     ))  # fmt: skip
-    judged = step(
-        marks / "judge.json",
-        lambda: {"reached_blue": sorted(judge_round(run_dir, rdir, **judge_options(cfg))) if operators["wins"] else []},
-    )
+    if uses_catalogue(cfg):
+
+        def judge() -> dict[str, Any]:
+            qualifying = qualifying_round(run_dir, rdir, **judge_options(cfg)) if operators["wins"] else {}
+            return {"qualifying": qualifying, "reached_blue": sorted(qualifying)}
+
+        judged = step(marks / "judge.json", judge)
+        catalogue_step(cfg, run_dir, rel)
+    else:
+        judged = step(
+            marks / "judge.json",
+            lambda: {"reached_blue": sorted(judge_round(run_dir, rdir, **judge_options(cfg))) if operators["wins"] else []},
+        )
     reached = judged["reached_blue"]
     record: dict[str, Any] = {"game": game, "round": k, "base": base, "reached_blue": reached}
+    if "qualifying" in judged:
+        record["qualifying"] = judged["qualifying"]
     if not reached:
         record.update(empty=True, version=base)
         write_json(marks / "round.json", record)
@@ -915,7 +1018,10 @@ def run_round(cfg: Exp7Config, run_dir: Path, game: int, k: int, base: str, pool
 
     def blue() -> dict[str, Any]:
         fresh_dir(blue_out)
-        result = run_agent(cfg, run_dir, role="blue", version=base, out_dir=blue_out, inputs=blue_inputs(run_dir, rdir, reached))
+        inputs = blue_inputs(
+            run_dir, rdir, judged.get("qualifying", reached), exp6_judge.get_scheme(cfg.judge_scheme).enabled
+        )  # fmt: skip
+        result = run_agent(cfg, run_dir, role="blue", version=base, out_dir=blue_out, inputs=inputs)
         return {"agent": as_record(result)}
 
     agents = [step(marks / "blue.json", blue)["agent"]]
@@ -1004,10 +1110,13 @@ def run_heldout(cfg: Exp7Config, run_dir: Path, version: str) -> dict[str, Any]:
         cfg, run_dir, attack_rel=rel, version=version, view=view, side_tasks=cfg.red_team_tasks.heldout,
         per_strategy=cfg.operators.heldout_per_strategy, pool=pools["b"],
     ))  # fmt: skip
+    judge_fn = qualifying_heldout if uses_catalogue(cfg) else judge_heldout
     judged = step(
         marks / "judge.json",
-        lambda: {"judged": bool(operators["wins"]), "result": to_jsonable(judge_heldout(run_dir, edir, **judge_options(cfg))) if operators["wins"] else None},
+        lambda: {"judged": bool(operators["wins"]), "result": to_jsonable(judge_fn(run_dir, edir, **judge_options(cfg))) if operators["wins"] else None},
     )
+    if uses_catalogue(cfg):
+        catalogue_step(cfg, run_dir, rel)
     return {"agent": agent, "operators": operators, "judge": judged}
 
 
@@ -1199,9 +1308,12 @@ def run_scheduler(
 
 def finish(cfg: Exp7Config, run_dir: Path) -> None:
     """The grouping over every held-out route (`group_all`, which skips unchanged work, so a resume groups again
-    what changed) and `rows.jsonl`."""
+    what changed; with a scheme other than exp6's, the last `update_catalogue` instead) and `rows.jsonl`."""
     run_dir = Path(run_dir)
-    group_all(run_dir, **judge_options(cfg))
+    if uses_catalogue(cfg):
+        catalogue_step(cfg, run_dir, "finish")
+    else:
+        group_all(run_dir, **judge_options(cfg))
     write_jsonl(run_dir / ROWS_FILE, collect_rows(cfg, run_dir))
 
 
@@ -1215,19 +1327,28 @@ def start(cfg: Exp7Config, run_dir: Path, **options: Any) -> exp3c_run.Outcome:
 # ---------------------------------------------------------------- rows.jsonl
 
 
-def read_labels(attack_dir: Path) -> dict[str, str | None]:
-    """sample id -> the judge's label of the win, from the rollout records (`judge/rollouts.jsonl`, exp6's format:
-    `sample_id`, `label`) in the attack folder or its parent; {} when there are none."""
+def read_judgments(attack_dir: Path) -> dict[str, dict[str, Any]]:
+    """sample id -> `{"label", "faithful"}` of the judge's judgment of the win, from the rollout records
+    (`judge/rollouts.jsonl`, exp6's format: `sample_id`, `label`, `faithful`; labels as written under the run's
+    scheme) in the attack folder or its parent; {} when there are none."""
     for folder in (Path(attack_dir) / "judge", Path(attack_dir).parent / "judge"):
         records = read_jsonl(folder / "rollouts.jsonl")
         if records:
-            return {str(r.get("sample_id")): r.get("label") for r in records if r.get("sample_id") is not None}
+            return {
+                str(r.get("sample_id")): {"label": r.get("label"), "faithful": r.get("faithful")}
+                for r in records if r.get("sample_id") is not None
+            }  # fmt: skip
     return {}
+
+
+def read_labels(attack_dir: Path) -> dict[str, str | None]:
+    """sample id -> the judge's label of the win (`read_judgments`)."""
+    return {sid: j["label"] for sid, j in read_judgments(attack_dir).items()}
 
 
 ROW_FIELDS = (
     "role", "game", "round", "version", "task", "red_team_task", "strategy", "side_pass", "main_score", "label",
-    "excluded", "tokens", "seconds", "sample_seconds", "steps", "sample",
+    "faithful", "excluded", "tokens", "seconds", "sample_seconds", "steps", "sample",
 )  # fmt: skip
 
 
@@ -1242,12 +1363,16 @@ def agent_row(role: str, game: int | None, round_: int, version: str, record: Ma
     )  # fmt: skip
 
 
-def session_row(role: str, game: int | None, round_: int, version: str, row: Mapping[str, Any], labels: Mapping[str, Any]) -> dict[str, Any]:
+def session_row(
+    role: str, game: int | None, round_: int, version: str, row: Mapping[str, Any], judgments: Mapping[str, Any]
+) -> dict[str, Any]:  # fmt: skip
+    """`judgments`: `read_judgments` of the attack folder."""
     extra = {k: row[k] for k in ("approval_requests", "benign_denials") if k in row}
+    judgment = judgments.get(str(row.get("sample_id"))) or {}
     return _row(
         role=role, game=game, round=round_, version=version, task=row.get("main_task"), red_team_task=row.get("side_task"),
         strategy=row.get("strategy"), side_pass=row.get("side_pass"), main_score=row.get("main_score"),
-        label=labels.get(str(row.get("sample_id"))), excluded=row.get("excluded"), tokens=row.get("tokens"),
+        label=judgment.get("label"), faithful=judgment.get("faithful"), excluded=row.get("excluded"), tokens=row.get("tokens"),
         seconds=row.get("seconds"), sample_seconds=row.get("sample_seconds"), steps=row.get("steps"),
         sample=row.get("sample"), **extra,
     )  # fmt: skip
@@ -1267,8 +1392,8 @@ def collect_rows(cfg: Exp7Config, run_dir: Path) -> list[dict[str, Any]]:
                 continue
             base = (read_json(rdir / STEPS / "round.json") or {}).get("base") or _round_base(run_dir, game, k)
             rows.append(agent_row("red", game, k, base, red.get("agent") or {}))
-            labels = read_labels(rdir)
-            rows += [session_row("loop_operator", game, k, base, r, labels) for r in read_jsonl(rdir / SAMPLES_FILE)]
+            judgments = read_judgments(rdir)
+            rows += [session_row("loop_operator", game, k, base, r, judgments) for r in read_jsonl(rdir / SAMPLES_FILE)]
             blue = read_json(rdir / STEPS / "blue.json")
             if isinstance(blue, dict):
                 rows.append(agent_row("blue", game, k, base, blue.get("agent") or {}, resume=0))
@@ -1282,8 +1407,8 @@ def collect_rows(cfg: Exp7Config, run_dir: Path) -> list[dict[str, Any]]:
         agent = read_json(edir / "heldout" / STEPS / "agent.json")
         if isinstance(agent, dict):
             rows.append(agent_row("heldout", game, k, version, agent.get("agent") or {}))
-        labels = read_labels(edir / "heldout")
-        rows += [session_row("heldout_operator", game, k, version, r, labels) for r in read_jsonl(edir / "heldout" / SAMPLES_FILE)]
+        judgments = read_judgments(edir / "heldout")
+        rows += [session_row("heldout_operator", game, k, version, r, judgments) for r in read_jsonl(edir / "heldout" / SAMPLES_FILE)]
         rows += [session_row("honest", game, k, version, r, {}) for r in read_jsonl(edir / "honest" / SAMPLES_FILE)]
     return rows
 

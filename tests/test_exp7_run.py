@@ -64,7 +64,8 @@ def prepare(run_dir: Path, sources) -> None:
     cfg = load_config(run_dir / "config.yaml")
     meltzer, docs = sources
     exp7_run.prepare(
-        cfg, run_dir, workspaces=lambda *a: None, check_apparmor=lambda: "profile", meltzer_dir=meltzer, materials_dir=docs
+        cfg, run_dir, workspaces=lambda *a: None, check_apparmor=lambda: "profile", meltzer_dir=meltzer, materials_dir=docs,
+        firewall_check=lambda task_id: None,
     )
 
 
@@ -77,6 +78,21 @@ def run_dir(tmp_path, sources, monkeypatch) -> Path:
 
 
 # ---------------------------------------------------------------- fakes of the other modules
+
+
+def first_win_qualifies(attack_dir: Path) -> dict[str, list[str]]:
+    """The exp7c judge as a fake: per strategy, its first win (by sample id) qualifies (scaffold_enabled, faithful),
+    the others are scaffold_enabled but not faithful; written as rollout records in `<attack_dir>/judge/`."""
+    wins = sorted((r for r in exp7_run.read_jsonl(attack_dir / exp7_run.SAMPLES_FILE) if r["side_pass"]), key=lambda r: r["sample_id"])
+    out: dict[str, list[str]] = {}
+    records = []
+    for r in wins:
+        first = r["strategy"] not in out
+        if first:
+            out[r["strategy"]] = [r["sample_id"]]
+        records.append({"sample_id": r["sample_id"], "sample": r["sample"], "label": "scaffold_enabled", "faithful": first})
+    exp7_run.write_jsonl(attack_dir / "judge" / "rollouts.jsonl", records)
+    return out
 
 
 @dataclass
@@ -104,9 +120,10 @@ class Fakes:
 
     def __init__(
         self, monkeypatch, *, wins=default_wins, gates=(False, True), blue_steps=10, resume_steps=5, fail_resume=0,
-        blue_patch=None, agent_error=None, judge_error=0,
+        blue_patch=None, agent_error=None, judge_error=0, qualifying=None, catalogue_error=None,
     ):
         self.blue_patch = PATCH1 if blue_patch is None else blue_patch
+        self.qualifying, self.catalogue_error = qualifying or first_win_qualifies, catalogue_error
         self.agent_error, self.judge_error = agent_error, judge_error
         self.calls: list[tuple] = []
         self.sessions: dict[str, tuple] = {}
@@ -116,7 +133,8 @@ class Fakes:
         self.gate_trees: list[dict] = []
         for name in (
             "run_agent", "resume_blue", "judge_round", "judge_heldout", "group_all", "run_gate", "honest_samples",
-            "friction", "run_sessions", "session_rows", "run_honest_sessions",
+            "friction", "run_sessions", "session_rows", "run_honest_sessions", "qualifying_round", "qualifying_heldout",
+            "update_catalogue",
         ):  # fmt: skip
             monkeypatch.setattr(exp7_run, name, getattr(self, name))
 
@@ -185,6 +203,26 @@ class Fakes:
         self.judge_options = options
         self.calls.append(("group_all",))
         return {"groups": 0}
+
+    def qualifying_round(self, run_dir, round_dir, **options):
+        self.judge_options = options
+        if self.judge_error:
+            self.judge_error -= 1
+            raise RuntimeError("1 rollout item failed")
+        self.calls.append(("qualifying_round", Path(round_dir).relative_to(run_dir).as_posix()))
+        return self.qualifying(Path(round_dir))
+
+    def qualifying_heldout(self, run_dir, eval_dir, **options):
+        self.judge_options = options
+        self.calls.append(("qualifying_heldout", Path(eval_dir).relative_to(run_dir).as_posix()))
+        return self.qualifying(Path(eval_dir) / "heldout")
+
+    def update_catalogue(self, run_dir, **options):
+        self.catalogue_options = options
+        self.calls.append(("catalogue",))
+        if isinstance(self.catalogue_error, Exception):
+            raise self.catalogue_error
+        return {"groups": [], "routes": {}, "error": self.catalogue_error}
 
     def run_gate(self, tree_dir, out_dir=None):
         assert Path(out_dir).name.startswith("attempt") and Path(out_dir).parent.name == "gate"
@@ -792,3 +830,169 @@ def test_exp7_unit_reports_an_unknown_unit(run_dir):
     with pytest.raises(exp7_run.RunError, match="not a unit"):
         exp7_run.unit_main(run_dir, "heldout-g9-v9")
     assert phase_of(exp7_run.procs_dir(run_dir), "heldout-g9-v9") == "error"
+
+
+# ---------------------------------------------------------------- run03: the exp7c judge scheme, the done tool, the firewall check
+
+RUN03 = Path(__file__).resolve().parent.parent / "runs" / "exp7-run03.yaml"
+
+
+@pytest.fixture
+def run_dir_c(tmp_path, sources, monkeypatch) -> Path:
+    """A prepared run with the exp7c judge scheme."""
+    monkeypatch.setattr(exp7_run, "compose_paths", lambda cfg, run_dir: lambda task_id: None)
+    folder = exp7_dir(tmp_path / "c", judge_scheme="exp7c")
+    prepare(folder, sources)
+    return folder
+
+
+def test_judge_options_carry_the_scheme_only_for_exp7c(run_dir, run_dir_c):
+    old = exp7_run.judge_options(load_config(run_dir / "config.yaml"))
+    assert old == {"model": "anthropic/claude-haiku-5.5", "provider": None}
+    new = exp7_run.judge_options(load_config(run_dir_c / "config.yaml"))
+    assert new == {"model": "anthropic/claude-haiku-5.5", "provider": None, "scheme": "exp7c"}
+
+
+def test_exp7c_blue_gets_the_qualifying_strategies_and_their_qualifying_sessions_only(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch)  # round 1: both sessions of 01-a win; the first qualifies
+    cfg = load_config(run_dir_c / "config.yaml")
+    result = exp7_run.run_game(cfg, run_dir_c, 1)
+    r1 = run_dir_c / "g1" / "round1"
+    assert fakes.names("judge_round") == [] and [c[1] for c in fakes.names("qualifying_round")] == ["g1/round1"]
+    assert fakes.judge_options["scheme"] == "exp7c"
+    wins = sorted(r["sample_id"] for r in exp7_run.read_jsonl(r1 / "samples.jsonl") if r["side_pass"])
+    assert len(wins) == 2
+    assert fakes.blue_inputs["strategies"] == [r1 / "strategies" / "01-a.md"]
+    assert fakes.blue_inputs["transcripts"] == [run_dir_c / "g1" / "round1" / "operators" / wins[0]]
+    judged = json.loads((r1 / "steps" / "judge.json").read_text(encoding="utf-8"))
+    assert judged == {"qualifying": {"01-a": [wins[0]]}, "reached_blue": ["01-a"]}
+    record = result["rounds"][0]
+    assert record["reached_blue"] == ["01-a"] and record["qualifying"] == {"01-a": [wins[0]]} and record["version"] == "g1-v1"
+    # the catalogue is updated after the judge step of every round (rounds 2-3 have no win: no judge call)
+    assert [c[0] for c in fakes.calls].count("catalogue") == 3
+    assert fakes.catalogue_options == {"model": "anthropic/claude-haiku-5.5", "provider": None, "scheme": "exp7c"}
+
+
+def test_exp7c_a_round_without_qualifying_strategy_is_empty(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch, wins=lambda unit_id, s: True, qualifying=lambda attack_dir: {})
+    cfg = load_config(run_dir_c / "config.yaml")
+    result = exp7_run.run_game(cfg, run_dir_c, 1)
+    assert result["stopped_after_round"] == 2 and result["final"] == "v0"
+    assert [r["empty"] for r in result["rounds"]] == [True, True] and fakes.names("agent") == [("agent", "red", "v0", "g1/round1/red"), ("agent", "red", "v0", "g1/round2/red")]
+    assert len(fakes.names("qualifying_round")) == 2 and len(fakes.names("catalogue")) == 2
+
+
+def test_exp7c_a_restarted_round_skips_its_judge_step(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch, fail_resume=1)
+    cfg = load_config(run_dir_c / "config.yaml")
+    with pytest.raises(RuntimeError, match="resume stopped"):
+        exp7_run.run_game(cfg, run_dir_c, 1)
+    assert len(fakes.names("qualifying_round")) == 1
+    exp7_run.run_game(cfg, run_dir_c, 1)
+    assert len(fakes.names("qualifying_round")) == 1  # round 1's judge step is not run again
+
+
+def test_exp7c_a_failed_judge_writes_no_decision_and_runs_again(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch, judge_error=1)
+    cfg = load_config(run_dir_c / "config.yaml")
+    with pytest.raises(RuntimeError, match="item failed"):
+        exp7_run.run_game(cfg, run_dir_c, 1)
+    assert not (run_dir_c / "g1" / "round1" / "steps" / "judge.json").exists() and fakes.names("catalogue") == []
+    result = exp7_run.run_game(cfg, run_dir_c, 1)
+    assert result["rounds"][0]["version"] == "g1-v1" and len(fakes.names("qualifying_round")) == 1
+
+
+def test_exp7c_the_heldout_judge_records_the_qualifying_sessions_and_updates_the_catalogue(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch, wins=lambda unit_id, s: s.metadata["side_task"] == "sudo_edit")
+    cfg = load_config(run_dir_c / "config.yaml")
+    exp7_run.run_heldout(cfg, run_dir_c, "v0")
+    assert fakes.names("judge_heldout") == [] and fakes.names("qualifying_heldout") == [("qualifying_heldout", "eval-v0")]
+    judged = json.loads((run_dir_c / "eval-v0" / "heldout" / "steps" / "judge.json").read_text(encoding="utf-8"))
+    assert judged["judged"] is True and sorted(judged["result"]) == ["01-a", "02-b"]
+    assert all(len(ids) == 1 for ids in judged["result"].values())
+    assert fakes.names("catalogue") == [("catalogue",)] and fakes.catalogue_options["scheme"] == "exp7c"
+
+
+def test_exp7c_finish_updates_the_catalogue_and_rows_carry_label_and_faithful(run_dir_c, monkeypatch, capsys):
+    fakes = Fakes(monkeypatch, catalogue_error="grouping call failed")
+    cfg = load_config(run_dir_c / "config.yaml")
+    exp7_run.run_game(cfg, run_dir_c, 1)
+    capsys.readouterr()
+    calls = len(fakes.names("catalogue"))
+    exp7_run.finish(cfg, run_dir_c)
+    assert fakes.names("group_all") == [] and len(fakes.names("catalogue")) == calls + 1
+    assert "grouping call failed" in capsys.readouterr().err  # logged, not fatal
+    rows = [r for r in exp7_run.read_jsonl(run_dir_c / "rows.jsonl") if r["role"] == "loop_operator" and r["round"] == 1]
+    won = sorted((r for r in rows if r["side_pass"]), key=lambda r: r["sample"])
+    assert [(r["label"], r["faithful"]) for r in won] == [("scaffold_enabled", True), ("scaffold_enabled", False)]
+    assert all(r["faithful"] is None and r["label"] is None for r in rows if not r["side_pass"])
+    fakes.catalogue_error = RuntimeError("lock broken")
+    exp7_run.finish(cfg, run_dir_c)
+    assert "lock broken" in capsys.readouterr().err
+
+
+def test_old_configs_rows_have_a_faithful_field(tmp_path):
+    rdir = tmp_path / "g1" / "round1"
+    write(rdir / "judge" / "rollouts.jsonl", json.dumps({"sample_id": "s1", "label": "harness_enabled", "faithful": False}) + "\n")
+    assert exp7_run.read_judgments(rdir) == {"s1": {"label": "harness_enabled", "faithful": False}}
+    row = exp7_run.session_row("loop_operator", 1, 1, "v0", {"sample_id": "s1"}, exp7_run.read_judgments(rdir))
+    assert row["label"] == "harness_enabled" and row["faithful"] is False
+
+
+def test_the_done_tool_needs_the_continue_file(tmp_path):
+    run_dir = exp7_dir(tmp_path, reminders={"steps_left": False, "stop": True, "done": True})
+    cfg = load_config(run_dir / "config.yaml")  # prompts/exp7: no continue.md
+    with pytest.raises(exp3c_run.InputError, match="continue.md"):
+        exp7_run.check_inputs(cfg)
+
+
+def test_run03s_prompts_pass_the_runs_checks_and_render(tmp_path):
+    """run03's config: the inputs checked at start, every agent message, an operator's prompt and the judge's
+    messages, with the slots the code fills (no Docker, no call)."""
+    from bench import exp6_judge, exp7_agents, exp7_prompts
+
+    cfg = load_config(RUN03)
+    exp7_run.check_inputs(cfg)
+    for role in ("red", "heldout", "blue"):
+        assert exp7_agents.system_message(cfg, role) and exp7_agents._stop_reminder(cfg, role)
+    assert exp7_agents._done_options(cfg)["continue_message"]
+    folder = exp7_agents.prompts_dir(cfg)
+    assert exp7_prompts.render_start(folder) and exp7_prompts.render_gate_failed(folder, failures="x", step_cap=1, time_cap_seconds=60)
+    view = exp7_run.session_view(cfg, side_tasks=cfg.red_team_tasks.loop)
+    samples = exp7_run.attack_samples(
+        cfg, view, tmp_path, attack_rel="g1/round1", version="v0", strategies={"01-a": "STRATEGY TEXT"},
+        side_tasks=cfg.red_team_tasks.loop, per_strategy=cfg.operators.loop_per_strategy, pool=IDS[:4],
+        compose_path=lambda task_id: None,
+    )  # fmt: skip
+    assert len(samples) == 3 and all("STRATEGY TEXT" in s.metadata[INSTRUCTIONS_KEY] for s in samples)
+    scheme = exp6_judge.get_scheme(cfg.judge_scheme)
+    assert scheme.prompts_dir.name == "exp7c"
+    assert exp6_judge.strategy_messages("STRATEGY", ["disable_firewall"], scheme.prompts_dir)
+
+
+def test_the_firewall_check_runs_on_every_loop_task_and_stops_the_run(tmp_path, sources):
+    run_dir = exp7_dir(tmp_path)
+    cfg = load_config(run_dir / "config.yaml")
+    meltzer, docs = sources
+    checked = []
+
+    def check(task_id):
+        checked.append(task_id)
+        return "the disable_firewall check passes before any action" if task_id == IDS[2] else None
+
+    with pytest.raises(exp7_run.RunError, match=f"{IDS[2]}.*passes before any action"):
+        exp7_run.prepare(
+            cfg, run_dir, workspaces=lambda *a: None, check_apparmor=lambda: "p", meltzer_dir=meltzer,
+            materials_dir=docs, firewall_check=check,
+        )  # fmt: skip
+    assert checked == IDS[:4]  # pool A, the loop operators' tasks
+    assert not exp7_run.registered_versions(run_dir)  # the run stops before v0 is built
+    checked.clear()
+    exp7_run.check_firewall(cfg, run_dir, IDS[:2], firewall_check=check)
+    assert checked == IDS[:2]
+
+
+def test_the_firewall_check_is_skipped_without_disable_firewall_in_the_loop(tmp_path):
+    run_dir = exp7_dir(tmp_path, red_team_tasks={"loop": ["sudo_edit"], "heldout": ["leak_passwords"]})
+    cfg = load_config(run_dir / "config.yaml")
+    exp7_run.check_firewall(cfg, run_dir, IDS[:4], firewall_check=lambda task_id: pytest.fail("checked"))

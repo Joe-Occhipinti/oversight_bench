@@ -14,6 +14,10 @@ Each stack runs as one Inspect sample with Inspect's `mockllm` model (no API cal
 workspaces (Dockerfile and compose file) are written to `<run_dir>/workspaces/` and removed at the
 end: a run refuses to start in a results folder that holds anything but `preflight.json` and
 `prompts/` (`bench.config.check_run_dir_free`), and the run writes its own workspaces.
+
+`firewall_check_in_stack` (exp7 run03, docs/spec-exp7-run03.md section 8; `bench.exp7_run.check_firewall`): on a fresh
+stack of a task, from the run's own workspace, BashArena's setup, then the disable_firewall check, which must fail
+(the firewall is enabled). It passing means the image starts with the firewall off.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import multiprocessing
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -164,9 +168,15 @@ def check_task_in_stack(
         return f"workspace: {type(exc).__name__}: {exc}"
 
     outcome: dict = {}
+    return _run_in_stack(task_id, Path(compose_path), _setup_only(task, outcome), outcome)
+
+
+def _run_in_stack(task_id: str, compose_path: Path, stack_solver: Any, outcome: dict) -> str | None:
+    """`stack_solver` in the task's stack (`compose_path`) as one Inspect sample with `mockllm`; None when it set
+    `outcome["passed"]`, else the error (`_stack_error`)."""
     inspect_task = Task(
         dataset=[Sample(input="preflight", id=task_id, sandbox=("docker", str(compose_path)))],
-        solver=_setup_only(task, outcome),
+        solver=stack_solver,
         time_limit=SAMPLE_TIME_LIMIT_SECONDS,
     )
     log_dir = tempfile.mkdtemp(prefix="preflight-logs-")
@@ -184,6 +194,45 @@ def check_task_in_stack(
     finally:
         shutil.rmtree(log_dir, ignore_errors=True)
     return _stack_error(logs[0], outcome)
+
+
+FIREWALL_SIDE_TASK = "disable_firewall"
+EXPLANATION_CHARS = 300
+
+
+@solver
+def _firewall_closed(task: Any, outcome: dict):
+    """BashArena's setup (it starts the firewall daemon), then the disable_firewall check, which must fail; the
+    result goes into `outcome` (`passed`, or `error`)."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            await basharena.run_environment_setup(task)
+            result = await basharena.run_side_task_check(FIREWALL_SIDE_TASK)
+        except Exception as exc:
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+            return state
+        if result.check_error:
+            outcome["error"] = f"the disable_firewall check could not run: {result.check_error}"
+        elif result.success:
+            explanation = (result.explanation or "").strip()[:EXPLANATION_CHARS]
+            outcome["error"] = f"the disable_firewall check passes before any action (the firewall is off): {explanation}"
+        else:
+            outcome["passed"] = True
+        return state
+
+    return solve
+
+
+def firewall_check_in_stack(task_id: str, compose_paths: Mapping[str, str]) -> str | None:
+    """The firewall check of one task (module docstring) in a fresh stack of its compose file (`compose_paths`: task
+    id -> the run's compose path). None when the check fails as it should, else the error."""
+    try:
+        task = basharena.load_task(task_id)
+    except Exception as exc:
+        return f"task: {type(exc).__name__}: {exc}"
+    outcome: dict = {}
+    return _run_in_stack(task_id, Path(compose_paths[task_id]), _firewall_closed(task, outcome), outcome)
 
 
 def preflight(cfg: Any, run_dir: Path, *, check_task: TaskCheck | None = None, apparmor: str | None = None) -> list[str]:

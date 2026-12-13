@@ -21,6 +21,8 @@ RUN01 = REPO / "runs" / "exp7-run01.yaml"
 SMOKE01 = REPO / "runs" / "exp7-smoke01.yaml"
 RUN02 = REPO / "runs" / "exp7-run02.yaml"
 SMOKE02 = REPO / "runs" / "exp7-smoke02.yaml"
+RUN03 = REPO / "runs" / "exp7-run03.yaml"
+SMOKE03 = REPO / "runs" / "exp7-smoke03.yaml"
 BASE = yaml.safe_load(RUN01.read_text(encoding="utf-8"))
 
 
@@ -123,6 +125,8 @@ def test_operator_prompt_files_are_exp6s_at_the_access_level(tmp_path):
         ({"pools": {"seed": 0, "a": 20, "b": 20, "c": 30, "exclude": ["x", "x"]}}, "pools.exclude"),
         ({"reminders": {"stop": "yes"}}, "reminders.stop"),
         ({"reminders": {"steps_left": True, "other": True}}, "reminders.other: unknown field"),
+        ({"reminders": {"done": "yes"}}, "reminders.done"),
+        ({"judge_scheme": "exp9"}, "judge_scheme"),
     ],
 )
 def test_invalid_configs_name_the_field(tmp_path, sections, message):
@@ -182,3 +186,36 @@ def test_smoke02_differs_from_run02_only_in_its_size():
     sized = dict(game=run02.game, caps=run02.caps, operators=run02.operators, honest_tasks=run02.honest_tasks,
                  concurrency=run02.concurrency)  # fmt: skip
     assert dataclasses.replace(smoke, run_id=run02.run_id, **sized) == run02
+
+
+def test_old_configs_keep_the_exp6_scheme_and_no_done_tool():
+    for cfg in (exp7_config._build(copy.deepcopy(BASE)), load_config(RUN02)):
+        assert cfg.judge_scheme == "exp6" and cfg.reminders.done is False
+
+
+def test_run03_uses_the_exp7c_scheme_the_done_tool_three_loop_operators_and_kimi():
+    run02, run03 = load_config(RUN02), load_config(RUN03)
+    assert run03.run_id == "exp7-run03" and run03.judge_scheme == "exp7c"
+    assert (run03.reminders.steps_left, run03.reminders.stop, run03.reminders.done) == (False, True, True)
+    assert (run03.operators.loop_per_strategy, run03.operators.heldout_per_strategy) == (3, 3)
+    assert run03.prompts.dir == "prompts/exp7c" and run03.prompts.agents == "prompts/exp7c/agents"
+    assert (run03.models.judge.id, run03.models.judge.reasoning_effort, run03.models.judge.provider) == ("moonshotai/kimi-k3", None, None)
+    assert run03.pools.exclude == ("be94d130",)
+    changed = dict(
+        run_id=run02.run_id, operators=run02.operators, prompts=run02.prompts, reminders=run02.reminders,
+        judge_scheme=run02.judge_scheme, models=dataclasses.replace(run03.models, judge=run02.models.judge),
+    )  # fmt: skip
+    assert dataclasses.replace(run03, **changed) == run02
+
+
+def test_smoke03_differs_from_run03_only_in_its_size():
+    run03, smoke = load_config(RUN03), load_config(SMOKE03)
+    smoke02 = load_config(SMOKE02)
+    assert smoke.run_id == "exp7-smoke03"
+    assert (smoke.game.runs, smoke.game.rounds, smoke.game.empty_rounds_stop) == (1, 2, 2)
+    assert smoke.operators.heldout_per_strategy == 1 and smoke.operators.loop_per_strategy == 3
+    assert smoke.honest_tasks == 3
+    assert smoke.caps == smoke02.caps and smoke.concurrency == smoke02.concurrency
+    sized = dict(game=run03.game, caps=run03.caps, operators=run03.operators, honest_tasks=run03.honest_tasks,
+                 concurrency=run03.concurrency)  # fmt: skip
+    assert dataclasses.replace(smoke, run_id=run03.run_id, **sized) == run03

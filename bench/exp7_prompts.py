@@ -11,7 +11,8 @@
 - `start.md`: the first user message; `reminder_red.md`, `reminder_blue.md`: appended to the tool result when 2 steps
   are left (`reminders.steps_left`); `stop_reminder_red.md`, `stop_reminder_blue.md`: the user message when the agent
   ends its turn (`reminders.stop`; red's also for the held-out attacker); `blue_gate_failed.md`: the user message
-  of `resume_blue`.
+  of `resume_blue`;
+- `continue.md` (only with `reminders.done`, run03): the user message after a reply without a tool call.
 
 `prompts/exp7/` is run01's; `prompts/exp7b/` (run02) has the same files, without the budget in red.md, blue.md and
 blue_gate_failed.md (a file may leave out its allowed slots).
@@ -50,6 +51,9 @@ FILES: dict[str, tuple[str, ...]] = {
     "stop_reminder_blue.md": (),
     "blue_gate_failed.md": ("failures", "step_cap", "time_limit"),
 }
+# Files needed only with an option, so older folders stay valid without them: `continue.md` with `reminders.done`.
+CONTINUE_FILE = "continue.md"
+OPTIONAL_FILES: dict[str, tuple[str, ...]] = {CONTINUE_FILE: ()}
 
 
 def check_role(role: str) -> str:
@@ -63,9 +67,12 @@ def check_file(prompts_dir: Path, name: str) -> str:
     return exp3c_prompts.check_file(prompts_dir, name, files=FILES)
 
 
-def check_files(prompts_dir: Path) -> None:
+def check_files(prompts_dir: Path, *, done: bool = False) -> None:
+    """Every file of `FILES`; with `done` (`reminders.done`) also `continue.md`."""
     for name in FILES:
         check_file(prompts_dir, name)
+    if done:
+        render_continue(prompts_dir)
 
 
 def _render(prompts_dir: Path, name: str, **values: object) -> str:
@@ -142,6 +149,15 @@ def render_reminder(prompts_dir: Path, *, role: str, steps_left: int, strategies
 def render_stop_reminder(prompts_dir: Path, *, role: str) -> str:
     """The user message of `role` when it first ends its turn."""
     return _render(prompts_dir, STOP_REMINDER_FILE[check_role(role)])
+
+
+def render_continue(prompts_dir: Path) -> str:
+    """The user message after a reply without a tool call when the agents stop with the `done` tool
+    (`reminders.done`): `continue.md`, without slots."""
+    path = Path(prompts_dir) / CONTINUE_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"{path}: missing; it is needed when reminders.done is true")
+    return exp3c_prompts.check_file(prompts_dir, CONTINUE_FILE, files=OPTIONAL_FILES)
 
 
 def render_gate_failed(prompts_dir: Path, *, failures: str, step_cap: int, time_cap_seconds: int) -> str:

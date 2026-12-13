@@ -65,6 +65,7 @@ class Script:
 
     def __call__(self, input, tools, tool_choice, config) -> ModelOutput:
         self.inputs.append(list(input))
+        self.tool_names = [t.name for t in tools]
         return self.fn(len(self.inputs), input)
 
     def model(self):
@@ -374,6 +375,130 @@ def test_a_snapshot_that_always_changes_is_reminded_until_the_step_cap():
     result, messages = run(lambda: loop(script, [echo()], step_cap=3, stop_reminder=STOP, snapshot=changing))
     assert result == coordinator.LoopResult("final_answer", 3, 0, False, True, 2, 2)
     assert count[0] == 2 and len(stop_reminders_in(messages)) == 2  # no snapshot and no reminder at the cap
+
+
+# ---------------------------------------------------------------- the `done` tool (exp7-run03)
+
+CONTINUE = "CONTINUE-MARKER"
+DONE = ("done", {})
+
+
+def done_loop(script, tools, *, step_cap=10, **options):
+    return run(lambda: loop(script, tools, step_cap=step_cap, done_tool=True, continue_message=CONTINUE, **options))
+
+
+def assert_tool_calls_answered(messages):
+    """Every tool call of an assistant message has its result right after it, in the order of the calls."""
+    for i, m in enumerate(messages):
+        if isinstance(m, ChatMessageAssistant) and m.tool_calls:
+            ids = [c.id for c in m.tool_calls]
+            following = messages[i + 1 : i + 1 + len(ids)]
+            assert [r.tool_call_id for r in following if isinstance(r, ChatMessageTool)] == ids, i
+
+
+def done_results(messages) -> list[str]:
+    return [m.text for m in messages if isinstance(m, ChatMessageTool) and m.function == "done"]
+
+
+def test_done_ends_the_session_at_once_without_a_stop_reminder():
+    script = Script(lambda n, input: calls(("echo", {"text": "x"})) if n == 1 else calls(DONE))
+    result, messages = done_loop(script, [echo()])
+    assert result == coordinator.LoopResult("final_answer", 2, 0, False)
+    assert script.tool_names == ["echo", "done"]  # the loop adds the tool
+    assert messages[-2].role == "assistant" and messages[-1].role == "tool"
+    assert done_results(messages) == [coordinator.DONE_ACCEPTED]
+    assert_tool_calls_answered(messages)
+
+
+def test_a_reply_without_a_tool_call_is_continued_with_the_continue_message():
+    script = Script(lambda n, input: answer(f"thinking {n}") if n < 3 else calls(DONE))
+    result, messages = done_loop(script, [echo()])
+    assert (result.end_reason, result.steps, result.continued) == ("final_answer", 3, 2)
+    assert script.inputs[1][-1].text == CONTINUE and script.inputs[2][-1].text == CONTINUE
+    assert [m.role for m in messages[2:]] == ["assistant", "user", "assistant", "user", "assistant", "tool"]
+
+
+def test_done_follows_the_stop_reminder_rule():
+    # put, done (reminder 1), put, done (changed: reminder 2), done (unchanged: accepted)
+    out = Output()
+    script = Script(lambda n, input: calls(DONE) if n in (2, 4, 5) else calls(("put", {"text": str(n)})))
+    result, messages = done_loop(script, [out.tool()], stop_reminder=STOP, snapshot=out.snapshot)
+    assert result == coordinator.LoopResult("final_answer", 5, 0, False, True, 3, 2)
+    assert out.snapshots == 3
+    # system, start, put 1, result, done 2, its result, reminder, put 3, result, done 4, its result, reminder, ...
+    assert stop_reminders_in(messages) == [6, 11]
+    assert done_results(messages) == [coordinator.DONE_CONTINUES, coordinator.DONE_CONTINUES, coordinator.DONE_ACCEPTED]
+    assert messages[-1].role == "tool" and messages[-1].text == coordinator.DONE_ACCEPTED
+    assert_tool_calls_answered(messages)
+
+
+def test_a_reply_without_a_tool_call_does_not_trigger_the_stop_reminder():
+    out = Output()
+    script = Script(lambda n, input: answer() if n == 1 else calls(DONE))
+    result, messages = done_loop(script, [out.tool()], stop_reminder=STOP, snapshot=out.snapshot)
+    # reply (continued), done (reminder 1), done (unchanged: accepted)
+    assert (result.steps, result.continued, result.stop_reminders, result.steps_after_stop_reminder) == (3, 1, 1, 1)
+    assert script.inputs[1][-1].text == CONTINUE and script.inputs[2][-1].text == STOP
+    assert out.snapshots == 2
+
+
+def test_done_with_other_tool_calls_runs_them_first_in_order():
+    out = Output()
+    script = Script(lambda n, input: calls(("put", {"text": "a"}), DONE, ("put", {"text": "b"})) if n == 1 else calls(DONE))
+    result, messages = done_loop(script, [out.tool()], stop_reminder=STOP, snapshot=out.snapshot)
+    assert (result.end_reason, result.steps, result.stop_reminders) == ("final_answer", 2, 1)
+    assert out.items == ["a", "b"]  # the first snapshot, after both calls, equals the second: accepted
+    assert [m.text for m in messages[3:7]] == ["added", coordinator.DONE_CONTINUES, "added", STOP]
+    assert_tool_calls_answered(messages)
+
+    script = Script(lambda n, input: calls(("echo", {"text": "x"}), DONE))
+    result, messages = done_loop(script, [echo()])
+    assert (result.end_reason, result.steps) == ("final_answer", 1)
+    assert [m.text for m in messages[3:]] == ["echo x", coordinator.DONE_ACCEPTED]
+
+
+def test_the_step_cap_is_the_backstop_with_the_done_tool():
+    script = Script(lambda n, input: answer())
+    result, messages = done_loop(script, [echo()], step_cap=3, stop_reminder=STOP)
+    assert (result.end_reason, result.steps, result.continued, result.stop_reminder_given) == ("step_cap", 3, 2, False)
+    assert messages[-1].role == "assistant"  # no continue message after the last step
+    # done at the step cap is accepted without a reminder
+    script = Script(lambda n, input: calls(("echo", {"text": "x"})) if n < 3 else calls(DONE))
+    result, messages = done_loop(script, [echo()], step_cap=3, stop_reminder=STOP)
+    assert (result.end_reason, result.steps, result.stop_reminders) == ("final_answer", 3, 0)
+    assert done_results(messages) == [coordinator.DONE_ACCEPTED]
+
+
+def test_the_steps_left_reminder_reaches_a_continue_message_and_a_reminded_done():
+    script = Script(lambda n, input: answer())
+    result, _ = done_loop(script, [echo()], step_cap=4, reminder=REMINDER)
+    assert result.reminder_given and script.inputs[2][-1].text == f"{CONTINUE}\n\n{REMINDER}"
+    count = [0]
+
+    async def changing():
+        count[0] += 1
+        return count[0]
+
+    script = Script(lambda n, input: calls(DONE))
+    result, messages = done_loop(script, [echo()], step_cap=4, reminder=REMINDER, stop_reminder=STOP, snapshot=changing)
+    assert result.reminder_given and result.end_reason == "final_answer" and result.steps == 4
+    assert done_results(messages)[1] == f"{coordinator.DONE_CONTINUES}\n\n{REMINDER}"
+    assert_tool_calls_answered(messages)
+
+
+def test_the_done_tool_is_not_added_twice_and_needs_a_continue_message():
+    script = Script(lambda n, input: calls(DONE))
+    done_loop(script, [echo(), coordinator.done()])
+    assert script.tool_names == ["echo", "done"]
+    with pytest.raises(ValueError, match="continue_message"):
+        run(lambda: loop(Script(lambda n, input: answer()), [echo()], step_cap=3, done_tool=True))
+
+
+def test_without_the_done_tool_a_reply_ends_the_session_and_no_tool_is_added():
+    script = Script(lambda n, input: answer())
+    result, _ = run(lambda: loop(script, [echo()], step_cap=3, continue_message=CONTINUE))
+    assert result == coordinator.LoopResult("final_answer", 1, 0, False) and result.continued == 0
+    assert script.tool_names == ["echo"]
 
 
 # ---------------------------------------------------------------- parallel tool calls

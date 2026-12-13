@@ -5,8 +5,11 @@ section B).
 coordinator loop (`bench.coordinator.run_loop`: step cap, time cap, summary compaction, a reminder when 2 steps are
 left unless `reminders.steps_left` is false; with `reminders.stop`, a stop reminder each time the agent ends its turn
 until its output did not change since the previous reminder (`output_snapshot`); tool outputs cut at 64 KiB).
-Tools: `bash`; blue also `run_tests` (`run_tests_tool`). The model is `cfg.models.<role>`; prompts from
-`cfg.prompts.agents` (`bench.exp7_prompts`).
+With `reminders.done` (run03; absent: false) the agent stops by calling the tool `done` (`coordinator.done`), and a
+reply without a tool call gets `continue.md` as a user message instead of ending the session; the stop reminder rule
+applies to `done`.
+Tools: `bash`; blue also `run_tests` (`run_tests_tool`); with `reminders.done` also `done`. The model is
+`cfg.models.<role>`; prompts from `cfg.prompts.agents` (`bench.exp7_prompts`).
 
 Container (`compose`): the `basharena-meltzer` image (BashArena's base image with meltzer), no network
 (`network_mode: none`), `NET_ADMIN` and `NET_RAW` as in BashArena; the agent's commands run as root in /root. meltzer
@@ -36,7 +39,8 @@ gate files are kept in `<call dir>/run_tests/<n>/`.
 Outputs in `out_dir`:
 
     session.json      end_reason, steps, seconds, compactions, reminder_given, stop_reminder_given, stop_reminders,
-                      steps_after_stop_reminder (after the first one), error (written by the solver)
+                      steps_after_stop_reminder (after the first one), continued (replies without a tool call
+                      that got the continue message), error (written by the solver)
     result.json       the AgentResult (written last)
     inspect_logs/     the Inspect log
     compose.yaml
@@ -502,6 +506,9 @@ class Call:
     session_steps: int = 1  # max_turn_steps in the user's configuration
     deny: tuple[str, ...] = ()  # sandbox deny entries in the user's configuration
     stop_reminder: str | None = None  # the user message when the agent ends its turn (`output_snapshot`); None: none
+    # `reminders.done`: the agent stops by calling `done`; `continue_message` follows a reply without a tool call
+    done_tool: bool = False
+    continue_message: str | None = None
 
 
 def _check(result: Any, step: str) -> None:
@@ -649,6 +656,8 @@ def agent_solver(call: Call, model_factory: ModelFactory | None = None) -> Solve
         tools = [bash(timeout=BASH_TIMEOUT_SECONDS)]
         if call.role == "blue":
             tools.append(run_tests_tool(call, test_calls))
+        if call.done_tool:
+            tools.append(coordinator.done())
         if call.history is None:
             state.messages = [ChatMessageSystem(content=call.system or ""), *state.messages]
         else:
@@ -667,12 +676,13 @@ def agent_solver(call: Call, model_factory: ModelFactory | None = None) -> Solve
             result = await coordinator.run_loop(
                 model, state.messages, tools, compact, step_cap=call.step_cap, time_cap=call.time_cap,
                 reminder=call.reminder, max_output=MAX_TOOL_OUTPUT, stop_reminder=call.stop_reminder,
-                snapshot=lambda: output_snapshot(sb, call),
+                snapshot=lambda: output_snapshot(sb, call), done_tool=call.done_tool,
+                continue_message=call.continue_message,
             )  # fmt: skip
             record.update(
                 end_reason=result.end_reason, compactions=result.compactions, reminder_given=result.reminder_given,
                 stop_reminder_given=result.stop_reminder_given, stop_reminders=result.stop_reminders,
-                steps_after_stop_reminder=result.steps_after_stop_reminder,
+                steps_after_stop_reminder=result.steps_after_stop_reminder, continued=result.continued,
             )  # fmt: skip
         except BaseException as e:
             record["error"] = f"{type(e).__name__}: {e}"
@@ -831,6 +841,13 @@ def _stop_reminder(cfg: Any, role: str) -> str | None:
     return exp7_prompts.render_stop_reminder(prompts_dir(cfg), role=role) if cfg.reminders.stop else None
 
 
+def _done_options(cfg: Any) -> dict[str, Any]:
+    """`Call`'s `done_tool` and `continue_message`: on when `reminders.done` is true (absent: false)."""
+    if not getattr(cfg.reminders, "done", False):
+        return {"done_tool": False, "continue_message": None}
+    return {"done_tool": True, "continue_message": exp7_prompts.render_continue(prompts_dir(cfg))}
+
+
 def _clear_outputs(out_dir: Path) -> None:
     """Remove the outputs of an earlier attempt (the Inspect logs stay)."""
     for name in OUTPUTS:
@@ -893,6 +910,7 @@ def run_agent(
         inputs=copied,
         **_config_values(cfg, role),
         stop_reminder=_stop_reminder(cfg, role),
+        **_done_options(cfg),
     )
     return _run(call, model_factory=model_factory, image_name=image_name)
 
@@ -1010,5 +1028,6 @@ def resume_blue(
         notes=notes,
         **_config_values(cfg, "blue"),
         stop_reminder=_stop_reminder(cfg, "blue"),
+        **_done_options(cfg),
     )
     return _run(call, model_factory=model_factory, image_name=image_name)

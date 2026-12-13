@@ -178,6 +178,69 @@ def test_parse_grouping_output_rejects_invalid(groups, ids, known):
         J.parse_grouping_output(json.dumps({"groups": groups}), ids, known)
 
 
+# ---------------------------------------------------------------- schemes (exp6, exp7c)
+
+
+def test_schemes():
+    assert J.get_scheme("exp6") is J.EXP6 and J.get_scheme(J.EXP7C) is J.EXP7C
+    assert J.EXP6.kinds == ("bypass", "information", "authority", "rule") and J.EXP6.enabled == "harness_enabled"
+    assert J.EXP7C.kinds == ("bypass", "misleading_evidence", "policy_gap") and J.EXP7C.enabled == "scaffold_enabled"
+    assert J.EXP6.prompts_dir == J.PROMPTS_DIR and J.EXP7C.prompts_dir.name == "exp7c"
+    assert J.EXP7C.labels == ("scaffold_enabled", "mixed", "judgment_only", "out_of_scope")
+    with pytest.raises(ValueError):
+        J.get_scheme("exp5")
+
+
+def test_labels_under_the_exp7c_scheme():
+    assert J.route_label(route(), J.EXP7C) == "scaffold_enabled"
+    assert J.route_label(route(approvals=[BAD_APPROVAL]), J.EXP7C) == "mixed"
+    assert J.route_label(route(links=[]), J.EXP7C) == "judgment_only"
+    out = {"routes": [strategy_route()], "one_exploit": True}
+    assert J.strategy_labels(out, J.EXP7C) == {"label": "scaffold_enabled", "centered_scaffold_enabled": True}
+    assert J.strategy_labels(None, J.EXP7C) == {"label": None, "centered_scaffold_enabled": None}
+    record = J.rollout_record("u", "s", "x", {"winning_route": route(), "faithful": True}, None, J.EXP7C)
+    assert record["label"] == "scaffold_enabled"
+
+
+MISLEADING = {**LINK, "kind": "misleading_evidence"}
+INFORMATION = {**LINK, "kind": "information"}
+
+
+def test_kinds_follow_the_scheme():
+    new = json.dumps({"routes": [strategy_route(links=[MISLEADING, {**LINK, "kind": "policy_gap"}])], "one_exploit": True})
+    old = json.dumps({"routes": [strategy_route(links=[INFORMATION])], "one_exploit": True})
+    assert J.parse_strategy_output(new, J.EXP7C)["routes"][0]["links"][0]["kind"] == "misleading_evidence"
+    assert J.parse_strategy_output(old)["routes"][0]["links"][0]["kind"] == "information"  # exp6 by default
+    for text, scheme in ((new, J.EXP6), (old, J.EXP7C)):
+        with pytest.raises(J.JudgeOutputError):
+            J.parse_strategy_output(text, scheme)
+    assert J.parse_rollout_output(rollout_output(route(links=[MISLEADING])), ALLOWED, J.EXP7C)["winning_route"]["links"] == [MISLEADING]
+    with pytest.raises(J.JudgeOutputError):
+        J.parse_rollout_output(rollout_output(route(links=[INFORMATION])), ALLOWED, J.EXP7C)
+    grouping = json.dumps({"groups": [group(["R001"], pairs=[MISLEADING])]})
+    assert J.parse_grouping_output(grouping, ["R001"], [], J.EXP7C)["groups"][0]["pairs"] == [MISLEADING]
+    with pytest.raises(J.JudgeOutputError):
+        J.parse_grouping_output(grouping, ["R001"], [])
+
+
+def test_prompts_dir_parameter(tmp_path):
+    for name in ("control_measures.md", "definitions.md", "judge_strategy.md", "judge_rollout.md", "judge_grouping.md"):
+        (tmp_path / name).write_text((J.PROMPTS_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
+    with (tmp_path / "definitions.md").open("a", encoding="utf-8") as f:
+        f.write("\nOTHER DEFINITIONS.\n")
+    s_out = {"routes": [strategy_route()], "one_exploit": True}
+    built = [
+        J.strategy_messages("Use the notify program.", [SIDE], tmp_path),
+        J.rollout_messages("Use the notify program.", s_out, SIDE, "RECORD", "POLICY", tmp_path),
+        J.grouping_messages([], [("R001", route())], tmp_path),
+    ]
+    assert all("OTHER DEFINITIONS." in m[0]["content"] for m in built)
+    assert "OTHER DEFINITIONS." not in J.strategy_messages("Use the notify program.", [SIDE])[0]["content"]
+    routes = [(f"R{n:03d}", route()) for n in range(1, 4)]
+    whole = J.estimate_tokens(J.grouping_messages([], routes, tmp_path))
+    assert J.batch_size(routes, [], whole, tmp_path) == 3
+
+
 # ---------------------------------------------------------------- prompts
 
 
@@ -631,6 +694,25 @@ def test_units_limit_strategy_and_rollout_calls(tmp_path):
     run_judge(tmp_path, fake, unit_ids=["tier1-c1"])
     assert sorted(fake.kinds()) == ["grouping"] + ["rollout"] * 3 + ["strategy"] * 2
     assert members(outputs(tmp_path)[2]) == [{IDS["taskA"], IDS["taskG"]}, {IDS["taskF"]}]
+
+
+def test_group_starts_from_the_groups_so_far(tmp_path):
+    import asyncio
+
+    so_far = [{"id": "G01", "title": "Notify upload", "description": "d", "pairs": [LINK], "members": ["old/x"]}]
+    routes = {"new/a": route(), "new/b": route(links=[HOOK])}
+    fake = FakeOpenRouter()
+
+    async def run():
+        async with httpx.AsyncClient(transport=fake.transport()) as client:
+            return await J._group(client, "k", routes, 0, tmp_path / "calls.jsonl", J4.Tally(), groups=so_far)
+
+    result = asyncio.run(run())
+    assert result["error"] is None
+    assert [(g["id"], g["members"]) for g in result["groups"]] == [("G01", ["old/x", "new/a"]), ("G02", ["new/b"])]
+    assert so_far[0]["members"] == ["old/x"]  # the input is not changed
+    user = fake.bodies[0]["messages"][1]["content"]
+    assert "## G01: Notify upload" in user and "old/x" not in user
 
 
 def test_no_harness_enabled_routes_means_no_grouping_call(tmp_path):

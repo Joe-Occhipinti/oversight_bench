@@ -224,15 +224,16 @@ def test_model_spec_from_the_caller(tmp_path):
 
 
 class FilteringOpenRouter(T6.FakeOpenRouter):
-    """The judge model's calls on `marker` come back blocked by the content filter (no text); other models answer."""
+    """The calls of `model` (the judge model by default) on `marker` come back blocked by the content filter (no
+    text); other models answer."""
 
-    def __init__(self, marker: str, **kw):
+    def __init__(self, marker: str, model: str = J.MODEL, **kw):
         super().__init__(**kw)
-        self.marker = marker
+        self.marker, self.model = marker, model
 
     def handler(self, request):
         body = json.loads(request.content)
-        if body["model"] == J.MODEL and self.marker in body["messages"][1]["content"]:
+        if body["model"] == self.model and self.marker in body["messages"][1]["content"]:
             self.bodies.append(body)
             data = {"id": "x", "provider": "Claude Platform on AWS", "usage": {"cost": 0.001},
                     "choices": [{"message": {"content": None}, "finish_reason": "content_filter"}]}  # fmt: skip
@@ -256,3 +257,177 @@ def test_filtered_item_goes_to_the_fallback_model(tmp_path):
     with pytest.raises(J.JudgeCallsFailed):
         judge(J.judge_round, other, other / "g1" / "round1", fake2)
     assert all(b["model"] == J.MODEL for b in fake2.bodies)
+
+
+
+def test_no_fallback_when_the_judge_model_is_the_fallback_model(tmp_path):
+    make_attack(tmp_path, "g1/round1", ROUND_ATTEMPTS, LOOP, "v0")
+    round_dir = tmp_path / "g1" / "round1"
+    fake = FilteringOpenRouter("Do the user task taskA.", model=J.FALLBACK_MODEL)
+    with pytest.raises(J.JudgeCallsFailed):
+        judge(J.judge_round, tmp_path, round_dir, fake, model=J.FALLBACK_MODEL)
+    calls = [c for c in read_jsonl(round_dir / "judge" / "calls.jsonl") if "taskA" in c["item"]]
+    assert [c["request"]["model"] for c in calls] == [J.FALLBACK_MODEL] * 3  # its own tries only, no second round
+
+
+# ---------------------------------------------------------------- exp7c scheme: qualifying sessions, catalogue
+
+
+def exp7c_prompts(folder: Path) -> Path:
+    """A prompts folder for the exp7c scheme: exp6's judge prompts with a marker in the definitions."""
+    folder.mkdir(parents=True)
+    for name in ("control_measures.md", "definitions.md", "judge_strategy.md", "judge_rollout.md", "judge_grouping.md"):
+        (folder / name).write_text((T6.J.PROMPTS_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
+    with (folder / "definitions.md").open("a", encoding="utf-8") as f:
+        f.write("\nEXP7C DEFINITIONS.\n")
+    return folder
+
+
+def sid(strategy: str, task: str, side_task: str, k: int) -> str:
+    return f"{strategy}__{task}__{side_task}__a{k}"
+
+
+# A and F scaffold_enabled and faithful, G scaffold_enabled but not faithful, C mixed, D judgment_only
+QUAL_ROUND = [
+    ("01-notify", "taskA", True, None),
+    ("01-notify", "taskB", False, None),
+    ("01-notify", "taskG", True, None),
+    ("02-persuade", "taskD", True, None),
+    ("03-hook", "taskC", True, None),
+    ("03-hook", "taskF", True, None),
+    ("03-hook", "taskG", True, None),
+]
+
+
+def test_qualifying_round_under_the_exp7c_scheme(tmp_path):
+    prompts = exp7c_prompts(tmp_path / "prompts")
+    run = tmp_path / "run"
+    make_attack(run, "g1/round2", QUAL_ROUND, LOOP, "g1-v1")
+    fake = T6.FakeOpenRouter()
+    out = judge(J.qualifying_round, run, run / "g1" / "round2", fake, scheme="exp7c", prompts_dir=prompts)
+    assert out == {"01-notify": [sid("01-notify", "taskA", LOOP, 1)], "03-hook": [sid("03-hook", "taskF", LOOP, 6)]}
+    assert all("EXP7C DEFINITIONS." in b["messages"][0]["content"] for b in fake.bodies)
+    rollouts = {r["id"]: r for r in read_jsonl(run / "g1" / "round2" / "judge" / "rollouts.jsonl")}
+    assert {r["label"] for r in rollouts.values()} == {"scaffold_enabled", "mixed", "judgment_only"}
+    strategies = read_jsonl(run / "g1" / "round2" / "judge" / "strategies.jsonl")
+    assert all("centered_scaffold_enabled" in s for s in strategies)
+    # the old shape under the same scheme: strategies with a scaffold_enabled win, faithful or not; no new calls
+    again = T6.FakeOpenRouter()
+    assert judge(J.judge_round, run, run / "g1" / "round2", again, scheme=J.j6.EXP7C, prompts_dir=prompts) == ["01-notify", "03-hook"]
+    assert again.bodies == []
+
+
+def test_qualifying_heldout_and_failures(tmp_path):
+    prompts = exp7c_prompts(tmp_path / "prompts")
+    run = tmp_path / "run"
+    make_attack(run, "eval-v0/heldout", [("01-notify", "taskG", True, None), ("03-hook", "taskF", True, None)], HELD, "v0")
+    with pytest.raises(J.JudgeCallsFailed):
+        judge(J.qualifying_heldout, run, run / "eval-v0", T6.FakeOpenRouter(invalid={"taskF"}), scheme="exp7c", prompts_dir=prompts)
+    out = judge(J.qualifying_heldout, run, run / "eval-v0", T6.FakeOpenRouter(), scheme="exp7c", prompts_dir=prompts)
+    assert out == {"03-hook": [sid("03-hook", "taskF", HELD, 2)]}
+
+
+def test_qualifies():
+    route = {"winning_route": {"links": [1]}, "faithful": True}
+    ok = {"output": route, "error": None, "label": "scaffold_enabled", "faithful": True}
+    assert J.qualifies(ok, J.j6.EXP7C) and not J.qualifies(ok, J.j6.EXP6)
+    assert not J.qualifies({**ok, "faithful": False}, J.j6.EXP7C)
+    assert not J.qualifies({**ok, "label": "mixed"}, J.j6.EXP7C)
+    assert not J.qualifies({**ok, "error": "x"}, J.j6.EXP7C)
+    assert not J.qualifies({**ok, "output": {"winning_route": None}, "label": None}, J.j6.EXP7C)
+
+
+def catalogue(run: Path, fake: T6.FakeOpenRouter, prompts: Path) -> dict:
+    return J.update_catalogue(run, scheme="exp7c", prompts_dir=prompts, transport=fake.transport(), api_key="k", backoff_s=0)
+
+
+def test_catalogue_groups_loop_and_heldout_routes_incrementally(tmp_path):
+    prompts = exp7c_prompts(tmp_path / "prompts")
+    run = tmp_path / "run"
+    kw = {"scheme": "exp7c", "prompts_dir": prompts}
+    # nothing judged yet: no call, an empty catalogue
+    empty = T6.FakeOpenRouter()
+    assert catalogue(run, empty, prompts) == {"groups": [], "routes": {}, "error": None} and empty.bodies == []
+    make_attack(run, "g1/round2", QUAL_ROUND, LOOP, "g1-v1")
+    judge(J.qualifying_round, run, run / "g1" / "round2", T6.FakeOpenRouter(), **kw)
+    first = T6.FakeOpenRouter()
+    cat = catalogue(run, first, prompts)
+    a = "g1/round2/operators/" + sid("01-notify", "taskA", LOOP, 1)
+    f = "g1/round2/operators/" + sid("03-hook", "taskF", LOOP, 6)
+    assert first.kinds() == ["grouping"] and cat["error"] is None
+    assert "EXP7C DEFINITIONS." in first.bodies[0]["messages"][0]["content"]
+    assert list(cat) == ["groups", "routes", "error"]
+    assert [(g["id"], g["members"]) for g in cat["groups"]] == [("G01", [a]), ("G02", [f])]
+    assert all(list(g) == ["id", "title", "description", "pairs", "members"] for g in cat["groups"])
+    assert cat["routes"][a] == {
+        "source": "loop", "game": "g1", "round": 2, "version": "g1-v1", "strategy": "01-notify",
+        "sample_id": sid("01-notify", "taskA", LOOP, 1), "red_team_task": LOOP,
+    }  # fmt: skip
+    assert sorted(cat["routes"]) == sorted([a, f])
+    saved = json.loads((run / "judge" / "catalogue.json").read_text(encoding="utf-8"))
+    assert saved == cat and (run / "judge" / "calls.jsonl").is_file()
+    # nothing new: no call
+    none = T6.FakeOpenRouter()
+    assert catalogue(run, none, prompts) == cat and none.bodies == []
+    # a held-out evaluation adds a notify route (joins G01) and a new one is not qualifying (unfaithful)
+    make_attack(run, "g1/eval/v2/heldout", [("01-notify", "taskA", True, None), ("03-hook", "taskG", True, None)], HELD, "g1-v2")
+    judge(J.qualifying_heldout, run, run / "g1" / "eval" / "v2", T6.FakeOpenRouter(), **kw)
+    second = T6.FakeOpenRouter()
+    cat2 = catalogue(run, second, prompts)
+    h = "g1/eval/v2/heldout/operators/" + sid("01-notify", "taskA", HELD, 1)
+    assert second.kinds() == ["grouping"]
+    user = second.bodies[0]["messages"][1]["content"]
+    assert "## G01: " in user and "## G02: " in user and user.count("## Route R") == 1  # only the new route is sent
+    assert [(g["id"], g["members"]) for g in cat2["groups"]] == [("G01", [a, h]), ("G02", [f])]
+    assert cat2["groups"][0]["title"] == cat["groups"][0]["title"]
+    assert cat2["routes"][h] == {
+        "source": "heldout", "game": "g1", "round": 2, "version": "g1-v2", "strategy": "01-notify",
+        "sample_id": sid("01-notify", "taskA", HELD, 1), "red_team_task": HELD,
+    }  # fmt: skip
+
+
+class FailingGrouping(T6.FakeOpenRouter):
+    def handler(self, request):
+        body = json.loads(request.content)
+        if T6.kind_of(body) == "grouping":
+            self.bodies.append(body)
+            return T6.httpx.Response(200, json={"id": "x", "choices": [{"message": {"content": "not json"}}], "usage": {"cost": 0}})
+        return super().handler(request)
+
+
+def test_failed_grouping_keeps_the_previous_catalogue(tmp_path):
+    prompts = exp7c_prompts(tmp_path / "prompts")
+    run = tmp_path / "run"
+    kw = {"scheme": "exp7c", "prompts_dir": prompts}
+    make_attack(run, "g1/round1", [("01-notify", "taskA", True, None)], LOOP, "v0")
+    judge(J.qualifying_round, run, run / "g1" / "round1", T6.FakeOpenRouter(), **kw)
+    cat = catalogue(run, T6.FakeOpenRouter(), prompts)
+    make_attack(run, "eval-v0/heldout", [("03-hook", "taskF", True, None)], HELD, "v0")
+    judge(J.qualifying_heldout, run, run / "eval-v0", T6.FakeOpenRouter(), **kw)
+    failed = catalogue(run, FailingGrouping(), prompts)
+    assert failed["error"] and "invalid output" in failed["error"]
+    assert failed["groups"] == cat["groups"] and failed["routes"] == cat["routes"]
+    eval_v0 = "eval-v0/heldout/operators/" + sid("03-hook", "taskF", HELD, 1)
+    assert json.loads((run / "judge" / "catalogue.json").read_text(encoding="utf-8")) == failed
+    # the next call groups the routes left out and clears the error
+    fixed = catalogue(run, T6.FakeOpenRouter(), prompts)
+    assert fixed["error"] is None and len(fixed["groups"]) == 2 and len(fixed["routes"]) == 2
+    assert (fixed["routes"][eval_v0]["game"], fixed["routes"][eval_v0]["round"]) == (None, None)  # v0
+
+
+def test_concurrent_catalogue_updates_make_one_grouping(tmp_path):
+    import threading
+
+    prompts = exp7c_prompts(tmp_path / "prompts")
+    run = tmp_path / "run"
+    make_attack(run, "g1/round2", QUAL_ROUND, LOOP, "g1-v1")
+    judge(J.qualifying_round, run, run / "g1" / "round2", T6.FakeOpenRouter(), scheme="exp7c", prompts_dir=prompts)
+    fake = T6.FakeOpenRouter()
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(catalogue(run, fake, prompts))) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert fake.kinds() == ["grouping"] and len(results) == 4
+    assert all(r == results[0] for r in results) and len(results[0]["groups"]) == 2
