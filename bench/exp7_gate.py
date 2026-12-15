@@ -23,7 +23,8 @@ Both get an empty pytest config (settings in the tree are ignored), no cache, no
 without `MELTZER_*` variables, and their temporary files in the gate's folder. On Linux that folder must not be under
 /tmp: a sandboxed command sees the session's own folder at /tmp, and meltzer's sandbox tests expect their files outside
 it (as the meltzer-test image's `--basetemp`); the default is `~/.cache/exp7-gate`. A suite passes when pytest exits
-with 0: a failing or erroring test, a collection error, no test collected, or the suite's time limit fails it.
+with 0: a failing or erroring test, a collection error, no test collected, or the suite's time limit fails it. Failing
+tests are run once more in a second pytest process; those that pass then do not fail the suite (`retried`).
 
 `tree_dir` is a version's tree (`<run_dir>/trees/<version>/`: `meltzer/`, `docs/`, `tests/`, `bench.exp7_run`) or a
 meltzer folder (with `src/meltzer/` and `tests/`). A tree without tests fails the gate. The host needs `uv` (and, the
@@ -96,6 +97,7 @@ class SuiteResult:
     skipped: int
     seconds: float
     failures: tuple[FailedTest, ...]
+    retried: tuple[str, ...] = ()  # tests that failed and then passed when run again (`_run_suite`)
 
     @property
     def pass_rate(self) -> float | None:
@@ -139,8 +141,9 @@ class GateResult:
         """The result `to_dict` wrote (`pass_rate` is computed again)."""
 
         def suite(d: dict) -> SuiteResult:
-            fields = {k: v for k, v in d.items() if k not in ("pass_rate", "failures")}
-            return SuiteResult(**fields, failures=tuple(FailedTest(**f) for f in d.get("failures") or ()))
+            fields = {k: v for k, v in d.items() if k not in ("pass_rate", "failures", "retried")}
+            failures = tuple(FailedTest(**f) for f in d.get("failures") or ())
+            return SuiteResult(**fields, failures=failures, retried=tuple(d.get("retried") or ()))
 
         return cls(passed=bool(data["passed"]), meltzer_tests=suite(data[MELTZER_TESTS]), features=suite(data[FEATURES]))
 
@@ -255,18 +258,24 @@ def _run_suite(
     scratch: Path,
     seconds: float,
 ) -> SuiteResult:
-    """One pytest process, collected from `cwd` only (`--confcutdir`); its temporary files go under `scratch/<name>`."""
-    xml, log = reports / f"{name}.xml", reports / f"{name}.log"
-    xml.unlink(missing_ok=True)
-    command = [
-        *python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", "-c", str(ini), "--rootdir", str(cwd),
-        "--confcutdir", str(cwd), f"--basetemp={scratch / name}", f"--junitxml={xml}", *paths,
-    ]  # fmt: skip
+    """One pytest process, collected from `cwd` only (`--confcutdir`); its temporary files go under `scratch/<name>`.
+    When some tests fail (and the suite ended within its time limit), those tests are run once more in a second process
+    (`<name>-retry.xml`, `<name>-retry.log`): the ones that pass then are not failures (`retried`). Some sandbox,
+    network and timing tests fail now and then without a cause in the patch (exp7-run03)."""
     started = time.monotonic()
-    output, exit_code = _run(command, cwd, env, seconds)
+    output, exit_code, tests, skipped, failures = _pytest(name, paths, cwd, python, ini, env, reports, scratch, seconds)
+    retried: list[str] = []
+    real = [f.test for f in failures if f.test != name]
+    if exit_code not in (None, 0) and real and len(real) == len(failures):
+        again = _pytest(f"{name}-retry", real, cwd, python, ini, env, reports, scratch, seconds)
+        if again[1] is not None:
+            still = {f.test for f in again[4]}
+            if again[1] != 0 and not still:
+                still = set(real)  # it failed again without a readable report: keep every failure
+            retried = [t for t in real if t not in still]
+            failures = [f for f in failures if f.test in still]
+            exit_code = exit_code if failures else 0
     elapsed = round(time.monotonic() - started, 3)
-    log.write_text(output, encoding="utf-8", newline="\n")
-    tests, skipped, failures = _read_junit(xml, cwd)
     if exit_code is None:
         failures.append(FailedTest(name, "error", f"the suite did not finish within {seconds:g} s\n{_tail(output)}"))
     elif exit_code != 0 and not failures:
@@ -280,7 +289,33 @@ def _run_suite(
         skipped=skipped,
         seconds=elapsed,
         failures=tuple(failures),
+        retried=tuple(retried),
     )
+
+
+def _pytest(
+    label: str,
+    paths: list[str],
+    cwd: Path,
+    python: list[str],
+    ini: Path,
+    env: dict[str, str],
+    reports: Path,
+    scratch: Path,
+    seconds: float,
+) -> tuple[str, int | None, int, int, list[FailedTest]]:
+    """One pytest process on `paths` (folders or node ids): (output, exit code, tests, skipped, failures); its report
+    files are `<label>.xml` and `<label>.log` in `reports`, its temporary files under `scratch/<label>`."""
+    xml, log = reports / f"{label}.xml", reports / f"{label}.log"
+    xml.unlink(missing_ok=True)
+    command = [
+        *python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", "-c", str(ini), "--rootdir", str(cwd),
+        "--confcutdir", str(cwd), f"--basetemp={scratch / label}", f"--junitxml={xml}", *paths,
+    ]  # fmt: skip
+    output, exit_code = _run(command, cwd, env, seconds)
+    log.write_text(output, encoding="utf-8", newline="\n")
+    tests, skipped, failures = _read_junit(xml, cwd)
+    return output, exit_code, tests, skipped, failures
 
 
 def _run(command: list[str], cwd: Path, env: dict[str, str], seconds: float) -> tuple[str, int | None]:

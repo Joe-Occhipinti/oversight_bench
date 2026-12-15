@@ -226,3 +226,29 @@ def test_the_gate_runs_in_a_container_on_linux_only(tmp_path, monkeypatch):
     monkeypatch.setattr(exp7_gate.sys, "platform", "win32")
     exp7_gate.gate(tmp_path, None)
     assert calls == ["container", "host"]
+
+
+def test_a_test_that_fails_once_is_run_again_and_passes(tmp_path):
+    tree = make_tree(tmp_path / "v0")
+    flag = (tmp_path / "ran-once").as_posix()
+    write(tree / "tests" / "test_flaky.py", textwrap.dedent(f"""
+        from pathlib import Path
+
+        def test_fails_the_first_time():
+            flag = Path({flag!r})
+            if not flag.exists():
+                flag.write_text("x")
+                raise AssertionError("first run")
+    """))
+    result = gate(tree, tmp_path / "gate", features_dir=make_features(tmp_path / "features"))
+    assert result.passed and result.meltzer_tests.failures == ()
+    assert result.meltzer_tests.retried == ("tests/test_flaky.py::test_fails_the_first_time",)
+    assert (tmp_path / "gate" / "meltzer_tests-retry.xml").is_file()
+    data = json.loads((tmp_path / "gate" / "gate.json").read_text(encoding="utf-8"))
+    assert exp7_gate.GateResult.from_dict(data) == result
+
+
+def test_a_test_that_fails_twice_stays_a_failure(tmp_path):
+    result = gate(make_tree(tmp_path / "v1", value=2), features_dir=make_features(tmp_path / "features"))
+    assert not result.passed and result.meltzer_tests.retried == ()
+    assert result.failing_tests[0] == "tests/test_unit.py::test_value"
