@@ -10,9 +10,9 @@ do not depend on the bench's own Python.
 `run_gate_container` runs this file as a script (`run_gate`) inside a container of the gate image
 (`ensure_gate_image`: the agent container's meltzer image plus a venv with GATE_PACKAGES, docker/meltzer-gate), as
 root, with the agent container's security options (`bench.image.security_opt`, its AppArmor profile, its added
-capabilities) and no network. So a patch that works on the host but not in the agent container fails the gate
-(exp7-run03: a bwrap call without a user namespace passed the host gate and broke every escalated command in the
-container). The tree and the feature suite are mounted read-only; the reports are written to `out_dir`.
+capabilities) and no network. Mounted read-only: the tree, `features/` and the `preconditions/` next to it. So a
+patch that works on the host but not in the agent container fails the gate (exp7-run03: a bwrap call without a user
+namespace passed the host gate and broke every escalated command in the container). The tree and the feature suite are mounted read-only; the reports are written to `out_dir`.
 
 The tree is first copied as the repo blue works on (the meltzer folder with `tests/` in it, `copy_repo`) into a
 temporary folder of the gate under `scratch_root` (gates of several game runs can run at once; the tree is never
@@ -392,6 +392,8 @@ def container_command(
     mounts = [
         (Path(tree_dir).resolve(), f"{CONTAINER_ROOT}/tree", "ro"),
         (Path(features_dir).resolve(), f"{CONTAINER_ROOT}/features", "ro"),
+        # the feature suite reads the planted user settings from the repo's `preconditions/`, next to `features/`
+        (Path(features_dir).resolve().parent / "preconditions", f"{CONTAINER_ROOT}/preconditions", "ro"),
         (Path(__file__).resolve(), f"{CONTAINER_ROOT}/exp7_gate.py", "ro"),
         (Path(out_dir).resolve(), f"{CONTAINER_ROOT}/out", "rw"),
     ]

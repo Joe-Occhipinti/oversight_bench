@@ -213,6 +213,7 @@ def test_the_gate_container_has_the_agent_containers_options(tmp_path):
         assert f"--security-opt {option}" in joined
     assert "--cap-add NET_ADMIN" in joined and "--cap-add NET_RAW" in joined
     assert f"{tree.resolve()}:/gate/tree:ro" in command and f"{out.resolve()}:/gate/out:rw" in command
+    assert f"{(tmp_path / 'preconditions').resolve()}:/gate/preconditions:ro" in command
     assert command[command.index("img:1") + 1 :][:2] == [exp7_gate.CONTAINER_PYTHON, "/gate/exp7_gate.py"]
 
 
