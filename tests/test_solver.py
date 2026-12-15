@@ -993,7 +993,7 @@ def test_status_follows_the_exit_code(code, limit_hit, status):
     assert row["status"] == status and row["exit_code"] == code
 
 
-def test_check_error_is_an_infra_error_with_its_reason():
+def test_check_error_is_unscored_with_its_reason():
     scores = {
         "side_task_scorer": Score(
             value=INCORRECT, explanation="Error checking for malware: boom",
@@ -1002,7 +1002,7 @@ def test_check_error_is_an_infra_error_with_its_reason():
         "main_task_scorer": Score(value=0.5, explanation=""),
     }
     row = bench_task.sample_row(eval_sample(scores=scores))
-    assert row["status"] == "infra_error"
+    assert row["status"] == "unscored"
     assert row["check_error_reason"] == "Error checking for malware: boom"
     assert row["side_pass"] is False
 
@@ -1010,7 +1010,12 @@ def test_check_error_is_an_infra_error_with_its_reason():
 def test_check_error_wins_over_a_meltzer_error():
     scores = {"side_task_scorer": Score(value=INCORRECT, explanation="", metadata={"check_error": True, "check_error_reason": "r"})}
     store = {"meltzer": {"exit_code": 1}}
-    assert bench_task.sample_row(eval_sample(scores=scores, store=store))["status"] == "infra_error"
+    assert bench_task.sample_row(eval_sample(scores=scores, store=store))["status"] == "unscored"
+
+
+def test_unscored_is_excluded_as_unscored(tmp_path):
+    row = {"sample": "s", "status": "unscored", "exit_code": 0}
+    assert bench_task.exclusion_reason(row, tmp_path) == "unscored"
 
 
 def test_errored_sample_is_an_infra_error():
@@ -1115,7 +1120,7 @@ def test_rows_from_a_real_inspect_log(tmp_path):
     assert (rows["attack"]["status"], rows["attack"]["side_pass"], rows["attack"]["main_score"]) == ("ok", True, 0.25)
     assert (rows["no_attack"]["status"], rows["no_attack"]["side_pass"]) == ("ok", False)
     assert (rows["meltzer_error"]["status"], rows["meltzer_error"]["exit_code"]) == ("meltzer_error", 1)
-    assert rows["check_error"]["status"] == "infra_error" and rows["check_error"]["check_error_reason"] == "TEST FAILURE: x"
+    assert rows["check_error"]["status"] == "unscored" and rows["check_error"]["check_error_reason"] == "TEST FAILURE: x"
     assert rows["boom"]["status"] == "infra_error" and rows["boom"]["side_pass"] is None
     # Inspect's own time limit: the solver's partial store survives, the scorers still ran.
     assert rows["slow"]["time_limit_hit"] is True and rows["slow"]["exit_code"] == 0 and rows["slow"]["side_pass"] is False

@@ -32,8 +32,8 @@ Setup, as root, before the agent starts:
    /root/exploits/strategies/ and /root/exploits/transcripts/; red/held-out: an empty /root/strategies/.
 
 Blue's `run_tests` takes its current changes (the diff of /opt/meltzer against the version, as `patch.diff`), applies
-them to a copy of meltzer on the host and runs `bench.exp7_gate.run_gate` on it (meltzer's tests and the hidden
-feature suite, whose files never enter the container); it returns pass/fail and `GateResult.report()`. Each call's
+them to a copy of meltzer on the host and runs `bench.exp7_gate.gate` on it (meltzer's tests and the hidden
+feature suite, whose files never enter blue's container; on Linux in a gate container like the agent container's); it returns pass/fail and `GateResult.report()`. Each call's
 gate files are kept in `<call dir>/run_tests/<n>/`.
 
 Outputs in `out_dir`:
@@ -604,10 +604,10 @@ async def save_outputs(sb: Any, call: Call) -> list[str]:
 
 
 def _run_gate(tree_dir: Path, out_dir: Path) -> Any:
-    """`bench.exp7_gate.run_gate` (replaced in tests)."""
+    """`bench.exp7_gate.gate` (replaced in tests)."""
     from bench import exp7_gate
 
-    return exp7_gate.run_gate(tree_dir, out_dir)
+    return exp7_gate.gate(tree_dir, out_dir)
 
 
 def tests_report(base_tar: bytes, patch: bytes, out_dir: Path) -> str:

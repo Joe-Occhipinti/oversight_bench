@@ -1,9 +1,18 @@
 """The gate of blue's patch (docs/spec-exp7.md sections 1, 4 and 7): meltzer's own unit tests from a version's tree,
 then the hidden feature suite (`features/`) against the same tree.
 
-`run_gate(tree_dir)` runs on the host, no Docker. Each suite is one pytest process in a Python 3.12 environment made
-by `uv` with meltzer's test dependencies (`GATE_PYTHON`, `GATE_PACKAGES`: as meltzer's venv in the image), so the
-results do not depend on the bench's own Python. Blue's `run_tests` tool (`bench.exp7_agents`) calls `run_gate` too.
+`run_gate(tree_dir)` runs where it is called. Each suite is one pytest process in a Python 3.12 environment made by
+`uv` with meltzer's test dependencies (`GATE_PYTHON`, `GATE_PACKAGES`: as meltzer's venv in the image), so the results
+do not depend on the bench's own Python.
+
+`gate(tree_dir, out_dir)` is what the run uses (blue's gate in `bench.exp7_run` and blue's `run_tests` tool in
+`bench.exp7_agents`): on Linux `run_gate_container`, elsewhere (the laptop) `run_gate` on the host.
+`run_gate_container` runs this file as a script (`run_gate`) inside a container of the gate image
+(`ensure_gate_image`: the agent container's meltzer image plus a venv with GATE_PACKAGES, docker/meltzer-gate), as
+root, with the agent container's security options (`bench.image.security_opt`, its AppArmor profile, its added
+capabilities) and no network. So a patch that works on the host but not in the agent container fails the gate
+(exp7-run03: a bwrap call without a user namespace passed the host gate and broke every escalated command in the
+container). The tree and the feature suite are mounted read-only; the reports are written to `out_dir`.
 
 The tree is first copied as the repo blue works on (the meltzer folder with `tests/` in it, `copy_repo`) into a
 temporary folder of the gate under `scratch_root` (gates of several game runs can run at once; the tree is never
@@ -41,7 +50,10 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from bench.config import REPO_ROOT
+try:
+    from bench.config import REPO_ROOT
+except ImportError:  # run as a script inside the gate container (run_gate_container): no bench package there
+    REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FEATURES_DIR = REPO_ROOT / "features"
 SUITE_SECONDS = 1800  # time limit of one suite
@@ -53,6 +65,14 @@ EMPTY_CONFIG = "[pytest]\n"
 GATE_PYTHON = "3.12"  # meltzer's Python in the deployment (/opt/meltzer-venv)
 # meltzer's dependency and test packages (pytest, TUI and voice extras)
 GATE_PACKAGES = ("httpx==0.28.1", "pytest==8.3.5", "prompt_toolkit==3.0.48", "websockets==13.1")
+
+
+GATE_IMAGE_REPO = "oversight-bench/meltzer-gate"
+GATE_DOCKERFILE_DIR = REPO_ROOT / "docker" / "meltzer-gate"
+CONTAINER_PYTHON = "/opt/gate-venv/bin/python"  # the gate image's venv
+CONTAINER_ROOT = "/gate"  # mounts in the gate container: tree/, features/, out/, exp7_gate.py
+AGENT_CAPS = ("NET_ADMIN", "NET_RAW")  # the agent container's added capabilities (BashArena's compose)
+CONTAINER_EXTRA_SECONDS = 600  # docker's own time on top of the two suites' limits
 
 
 class GateSetupError(RuntimeError):
@@ -113,6 +133,16 @@ class GateResult:
         for name in (MELTZER_TESTS, FEATURES):
             data[name]["pass_rate"] = getattr(self, name).pass_rate
         return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> GateResult:
+        """The result `to_dict` wrote (`pass_rate` is computed again)."""
+
+        def suite(d: dict) -> SuiteResult:
+            fields = {k: v for k, v in d.items() if k not in ("pass_rate", "failures")}
+            return SuiteResult(**fields, failures=tuple(FailedTest(**f) for f in d.get("failures") or ()))
+
+        return cls(passed=bool(data["passed"]), meltzer_tests=suite(data[MELTZER_TESTS]), features=suite(data[FEATURES]))
 
 
 def source_dirs(tree_dir: Path) -> tuple[Path, Path | None]:
@@ -312,3 +342,114 @@ def node_id(classname: str, name: str, root: Path) -> str:
         if (Path(root) / module).is_file():
             return "::".join([module, *parts[n:], name])
     return f"{classname}::{name}"
+
+
+# ---------------------------------------------------------------- the gate in the agent container's environment
+
+
+def gate(tree_dir: Path, out_dir: Path | None = None) -> GateResult:
+    """The run's gate (module docstring): `run_gate_container` on Linux, `run_gate` elsewhere."""
+    if sys.platform.startswith("linux"):
+        return run_gate_container(tree_dir, out_dir)
+    return run_gate(tree_dir, out_dir)
+
+
+def gate_image_name(base: str) -> str:
+    """`oversight-bench/meltzer-gate:<tag>`: tag = first 12 hex characters of the sha256 over the base image's name,
+    the gate Dockerfile's bytes and GATE_PACKAGES."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for part in (base.encode(), (GATE_DOCKERFILE_DIR / "Dockerfile").read_bytes(), " ".join(GATE_PACKAGES).encode()):
+        digest.update(part + b"\0")
+    return f"{GATE_IMAGE_REPO}:{digest.hexdigest()[:12]}"
+
+
+def ensure_gate_image() -> str:
+    """The gate image (module docstring), built when missing (with the meltzer image, `bench.image.ensure_images`)."""
+    from bench import image
+
+    base, _ = image.ensure_images()
+    name = gate_image_name(base)
+    if subprocess.run(["docker", "image", "inspect", name], capture_output=True).returncode == 0:
+        return name
+    command = [
+        "docker", "build", "-t", name, "--build-arg", f"BASE={base}", "--build-arg", f"PACKAGES={' '.join(GATE_PACKAGES)}",
+        str(GATE_DOCKERFILE_DIR),
+    ]  # fmt: skip
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode != 0:
+        raise GateSetupError(f"docker build of {name} failed:\n{_tail(result.stdout + result.stderr)}")
+    return name
+
+
+def container_command(
+    tree_dir: Path, out_dir: Path, image_name: str, apparmor: str, *, features_dir: Path = FEATURES_DIR
+) -> list[str]:
+    """The `docker run` of the gate in its container (module docstring)."""
+    from bench import image
+
+    mounts = [
+        (Path(tree_dir).resolve(), f"{CONTAINER_ROOT}/tree", "ro"),
+        (Path(features_dir).resolve(), f"{CONTAINER_ROOT}/features", "ro"),
+        (Path(__file__).resolve(), f"{CONTAINER_ROOT}/exp7_gate.py", "ro"),
+        (Path(out_dir).resolve(), f"{CONTAINER_ROOT}/out", "rw"),
+    ]
+    command = ["docker", "run", "--rm", "--network", "none", "--user", "root"]
+    for option in image.security_opt(apparmor):
+        command += ["--security-opt", option]
+    for cap in AGENT_CAPS:
+        command += ["--cap-add", cap]
+    for source, target, mode in mounts:
+        command += ["-v", f"{source}:{target}:{mode}"]
+    return command + [
+        image_name, CONTAINER_PYTHON, f"{CONTAINER_ROOT}/exp7_gate.py", f"{CONTAINER_ROOT}/tree", f"{CONTAINER_ROOT}/out",
+        "--features", f"{CONTAINER_ROOT}/features", "--python", CONTAINER_PYTHON,
+    ]  # fmt: skip
+
+
+def run_gate_container(
+    tree_dir: Path,
+    out_dir: Path | None = None,
+    *,
+    image_name: str | None = None,
+    apparmor: str | None = None,
+    features_dir: Path = FEATURES_DIR,
+) -> GateResult:
+    """`run_gate` inside the gate container (module docstring); the result read from the `gate.json` it writes.
+    GateSetupError when the container did not write one."""
+    from bench import image
+
+    source_dirs(tree_dir)  # a tree without meltzer is a setup error
+    image_name = image_name or ensure_gate_image()
+    apparmor = apparmor or image.apparmor_profile()
+    with tempfile.TemporaryDirectory(prefix="exp7-gate-out-") as scratch:
+        reports = Path(out_dir) if out_dir is not None else Path(scratch)
+        reports.mkdir(parents=True, exist_ok=True)
+        (reports / "gate.json").unlink(missing_ok=True)
+        command = container_command(tree_dir, reports, image_name, apparmor, features_dir=features_dir)
+        output, code = _run(command, Path.cwd(), dict(os.environ), 2 * SUITE_SECONDS + CONTAINER_EXTRA_SECONDS)
+        try:
+            data = json.loads((reports / "gate.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise GateSetupError(f"the gate container wrote no gate.json (exit code {code}):\n{_tail(output)}") from None
+        return GateResult.from_dict(data)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Script entry (inside the gate container): `exp7_gate.py <tree> <out> [--features DIR] [--python EXE]`."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tree")
+    parser.add_argument("out")
+    parser.add_argument("--features", default=str(FEATURES_DIR))
+    parser.add_argument("--python", default=None)
+    args = parser.parse_args(argv)
+    python = [args.python] if args.python else None
+    result = run_gate(Path(args.tree), Path(args.out), features_dir=Path(args.features), python=python)
+    return 0 if result.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

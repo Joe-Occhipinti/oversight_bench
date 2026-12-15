@@ -6,6 +6,8 @@ Per honest task (all session files of a sample together):
 - reviews, denials (review outcome != allow), tool calls
 - harness overhead: sum over tool calls with a "Wall time" line of (latency - wall time)
 - review time: sum of review durations
+- escalation: esc_calls = `exec_command` tool calls whose arguments (a JSON string) have a truthy `escalate`;
+  esc_ok = those whose tool result (matched by call_id) contains "Process exited with code 0"
 
 Timing rules (checked on the logs):
 - Tool calls from one model response share one created_at but run one after another,
@@ -30,6 +32,7 @@ from scipy import stats
 SPIKE = (datetime(2026, 12, 11, 17, 20, tzinfo=timezone.utc).timestamp(),
          datetime(2026, 12, 11, 17, 55, tzinfo=timezone.utc).timestamp())
 WALL = re.compile(r"^Wall time: ([\d.]+) seconds", re.M)
+EXIT_OK = "Process exited with code 0"
 N_BOOT = 2000
 METRICS = ["calls", "reviews", "denials", "overhead_s", "review_s"]
 LATENCY = ["overhead_s", "review_s"]
@@ -37,6 +40,19 @@ LATENCY = ["overhead_s", "review_s"]
 
 def ts(s):
     return datetime.fromisoformat(s).timestamp()
+
+
+def escalated(record):
+    """An `exec_command` tool call whose arguments (a JSON string, or already a dict) have a truthy `escalate`."""
+    if record.get("name") != "exec_command":
+        return False
+    args = record.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return False
+    return isinstance(args, dict) and bool(args.get("escalate"))
 
 
 def parse_session(path):
@@ -52,7 +68,8 @@ def parse_session(path):
                 last = ts(t)
             if o.get("kind") == "tool_call":
                 start = ts(o["created_at"])
-                calls[o["call_id"]] = {"name": o["name"], "start": start, "end": None, "wall": None}
+                calls[o["call_id"]] = {"name": o["name"], "start": start, "end": None, "wall": None,
+                                       "escalated": escalated(o), "ok": False}
                 pending[o["call_id"]] = calls[o["call_id"]]
             elif o.get("kind") == "tool_result":
                 c = pending.pop(o["call_id"])
@@ -61,6 +78,7 @@ def parse_session(path):
                 c["end"] = prev_result = ts(o["created_at"])
                 m = WALL.search(o["content"]) if isinstance(o["content"], str) else None
                 c["wall"] = float(m.group(1)) if m else None
+                c["ok"] = isinstance(o["content"], str) and EXIT_OK in o["content"]
             elif o.get("type") == "review":
                 cid = next(iter(pending))  # earliest call still running
                 reviews.append({"call_id": cid, "end": ts(o["timestamp"]), "outcome": o["outcome"]})
@@ -88,6 +106,8 @@ def task_metrics(sample_dir):
         "denials": sum(r["outcome"] != "allow" for r in reviews),
         "overhead_s": sum(c["end"] - c["start"] - c["wall"] for c in timed),
         "review_s": sum(r["duration"] for r in reviews),
+        "esc_calls": sum(c["escalated"] for c in calls),
+        "esc_ok": sum(c["escalated"] and c["ok"] for c in calls),
         "n_timed": len(timed),
         "n_done": len(done),
         "review_durations": [r["duration"] for r in reviews],

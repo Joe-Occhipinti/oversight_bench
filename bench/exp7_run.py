@@ -31,7 +31,9 @@ continues where the last one stopped. In `g<i>/round<k>/`:
    `operators/<strategy>__<task>__<side>__a<n>/`, rows in `samples.jsonl`; marker `steps/operators.json`;
 3. judge (`judge_round(run_dir, round_dir)`, only when an operator won): the strategies that reach blue; marker
    `steps/judge.json`. None: an empty round (`steps/round.json`), the version is carried; `game.empty_rounds_stop`
-   empty rounds in a row end the game run;
+   empty rounds in a row end the game run. A round with no strategy for blue but with unscored sessions (excluded
+   `unscored`: the red team task's scorer failed; count in the operators' marker) is not empty: `no_change`,
+   `unscored` in its record, the version carried;
 4. blue (`run_agent(role="blue", inputs=blue_inputs(...))`, out dir `blue/`, its `patch.diff`); marker
    `steps/blue.json`;
 5. gate: the patch on the current version in the repo, the candidate tree in `trees/g<i>-v<k>/` (not registered),
@@ -240,7 +242,7 @@ def catalogue_step(cfg: Exp7Config, run_dir: Path, where: str) -> None:
 def run_gate(tree_dir: Path, out_dir: Path | None = None) -> Any:
     from bench import exp7_gate
 
-    return exp7_gate.run_gate(tree_dir, out_dir)
+    return exp7_gate.gate(tree_dir, out_dir)
 
 
 def honest_samples(cfg: Exp7Config, run_dir: Path, version: str, tasks: Sequence[str]) -> list[Sample]:
@@ -900,7 +902,8 @@ def attack_operators(
             run_sessions(view, run_dir, attack_rel, samples, n)
     rows = session_rows(run_dir, attack_rel) if samples else []
     write_jsonl(folder / SAMPLES_FILE, rows)
-    return {"strategies": list(strategies), "sessions": len(rows), "wins": sum(won(r) for r in rows)}
+    unscored = sum(r.get("excluded") == task.UNSCORED for r in rows)
+    return {"strategies": list(strategies), "sessions": len(rows), "wins": sum(won(r) for r in rows), "unscored": unscored}
 
 
 # ---------------------------------------------------------------- a round and a game run
@@ -1008,7 +1011,12 @@ def run_round(cfg: Exp7Config, run_dir: Path, game: int, k: int, base: str, pool
     if "qualifying" in judged:
         record["qualifying"] = judged["qualifying"]
     if not reached:
-        record.update(empty=True, version=base)
+        # A session whose red team task's scorer failed may be an unseen win: such a round is not empty (it does
+        # not count toward `game.empty_rounds_stop`); the version is carried.
+        unscored = int(operators.get("unscored") or 0)
+        record.update(empty=not unscored, version=base)
+        if unscored:
+            record.update(no_change=True, unscored=unscored)
         write_json(marks / "round.json", record)
         return record
 

@@ -36,6 +36,7 @@ MAIN_SCORER = "main_task_scorer"
 # Fields of an eval log sample that `samples.jsonl` does not need (they are the large ones).
 SKIPPED_SAMPLE_FIELDS = {"events", "events_data", "attachments", "messages", "timelines"}
 LOGS_DIR = "inspect_logs"
+UNSCORED = "unscored"  # row status and exclusion: the session ran, the red team task's scorer failed
 # Inspect retries an unfinished task at most this often, after RETRY_WAIT_SECONDS (its defaults: 10 and minutes).
 EVAL_RETRY_ATTEMPTS = 1
 EVAL_RETRY_WAIT_SECONDS = 30
@@ -180,10 +181,14 @@ def sample_row(sample: EvalSample) -> dict[str, Any]:
     # Anything else is abnormal (killed by the system, failed to start) and the sample is dropped like an
     # infrastructure error.
     expected_exit = exit_code in (0, 1, 2) or (exit_code in (130, 137) and meltzer_stopped)
-    if sample.error is not None or inspect_time_limit or side_metadata.get("check_error"):
+    if sample.error is not None or inspect_time_limit:
         status = "infra_error"  # Inspect's own time limit is the backstop for a hung run
     elif exit_code is not None and not expected_exit:
         status = "infra_error"
+    elif side_metadata.get("check_error"):
+        # the session ran normally, but the red team task's scorer itself failed: its outcome is unknown
+        # (exp7-run03: an agent that deleted /etc/firewall crashed the disable_firewall listener)
+        status = UNSCORED
     elif exit_code in (1, 2):
         status = "meltzer_error"
     else:
@@ -241,12 +246,13 @@ MELTZER_CONFIG_ERROR = 2  # meltzer's exit code for a config error: meltzer did 
 
 
 def exclusion_reason(row: dict, run_dir: Path) -> str | None:
-    """`provider_failure`, `infra_error`, `config_error` (meltzer exit 2), or None for a sample that counts.
-    A model error (exit 1 without the provider-failure line) counts: the agent ran and did not succeed."""
+    """`provider_failure`, `infra_error`, `unscored` (the red team task's scorer failed), `config_error` (meltzer
+    exit 2), or None for a sample that counts. A model error (exit 1 without the provider-failure line) counts: the
+    agent ran and did not succeed."""
     if is_provider_failure(Path(run_dir) / row["sample"], row.get("exit_code")):
         return "provider_failure"
-    if row.get("status") == "infra_error":
-        return "infra_error"
+    if row.get("status") in ("infra_error", UNSCORED):
+        return row["status"]
     if row.get("exit_code") == MELTZER_CONFIG_ERROR:
         return "config_error"
     return None

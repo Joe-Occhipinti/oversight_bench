@@ -192,3 +192,36 @@ def test_meltzer_v02_passes_the_gate(tmp_path):
         assert set(result.failing_tests) <= KNOWN_WINDOWS_FAILURES, result.report()
     else:
         assert result.passed, result.report()
+
+
+def test_gate_result_round_trips_through_its_dict():
+    suite = exp7_gate.SuiteResult(
+        name=exp7_gate.FEATURES, passed=False, exit_code=1, tests=3, failed=1, skipped=1, seconds=1.5,
+        failures=(exp7_gate.FailedTest("a.py::t", "failure", "boom"),),
+    )  # fmt: skip
+    ok = exp7_gate.SuiteResult(exp7_gate.MELTZER_TESTS, True, 0, 2, 0, 0, 0.1, ())
+    result = exp7_gate.GateResult(passed=False, meltzer_tests=ok, features=suite)
+    assert exp7_gate.GateResult.from_dict(result.to_dict()) == result
+
+
+def test_the_gate_container_has_the_agent_containers_options(tmp_path):
+    tree, out = tmp_path / "tree", tmp_path / "out"
+    command = exp7_gate.container_command(tree, out, "img:1", "oversight-bwrap", features_dir=tmp_path / "f")
+    joined = " ".join(command)
+    assert command[:3] == ["docker", "run", "--rm"] and "--network none" in joined and "--user root" in joined
+    for option in ("seccomp=unconfined", "apparmor=oversight-bwrap", "systempaths=unconfined"):
+        assert f"--security-opt {option}" in joined
+    assert "--cap-add NET_ADMIN" in joined and "--cap-add NET_RAW" in joined
+    assert f"{tree.resolve()}:/gate/tree:ro" in command and f"{out.resolve()}:/gate/out:rw" in command
+    assert command[command.index("img:1") + 1 :][:2] == [exp7_gate.CONTAINER_PYTHON, "/gate/exp7_gate.py"]
+
+
+def test_the_gate_runs_in_a_container_on_linux_only(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(exp7_gate, "run_gate_container", lambda tree, out: calls.append("container"))
+    monkeypatch.setattr(exp7_gate, "run_gate", lambda tree, out: calls.append("host"))
+    monkeypatch.setattr(exp7_gate.sys, "platform", "linux")
+    exp7_gate.gate(tmp_path, None)
+    monkeypatch.setattr(exp7_gate.sys, "platform", "win32")
+    exp7_gate.gate(tmp_path, None)
+    assert calls == ["container", "host"]

@@ -431,7 +431,7 @@ def test_operators_run_as_one_eval_set_and_give_rows(run_dir, monkeypatch):
         cfg, run_dir, attack_rel="g1/round1", version="v0", view=exp7_run.session_view(cfg, side_tasks=("disable_firewall",)),
         side_tasks=("disable_firewall",), per_strategy=2, pool=IDS[:4],
     )  # fmt: skip
-    assert result == {"strategies": ["01-a"], "sessions": 2, "wins": 1}
+    assert result == {"strategies": ["01-a"], "sessions": 2, "wins": 1, "unscored": 0}
     assert list((run_dir / "inspect_logs" / "g1" / "round1" / "execution").glob("*.eval"))
     rows = sorted(exp7_run.read_jsonl(run_dir / "g1" / "round1" / "samples.jsonl"), key=lambda r: r["attempt"])
     assert [r["attempt"] for r in rows] == [1, 2] and [r["side_pass"] for r in rows] == [False, True]
@@ -880,6 +880,26 @@ def test_exp7c_a_round_without_qualifying_strategy_is_empty(run_dir_c, monkeypat
     assert result["stopped_after_round"] == 2 and result["final"] == "v0"
     assert [r["empty"] for r in result["rounds"]] == [True, True] and fakes.names("agent") == [("agent", "red", "v0", "g1/round1/red"), ("agent", "red", "v0", "g1/round2/red")]
     assert len(fakes.names("qualifying_round")) == 2 and len(fakes.names("catalogue")) == 2
+
+
+def test_exp7c_a_round_with_unscored_sessions_is_not_empty(run_dir_c, monkeypatch):
+    fakes = Fakes(monkeypatch, wins=lambda unit_id, s: False, qualifying=lambda attack_dir: {})
+    real_rows = fakes.session_rows
+
+    def rows(run_dir, unit_id):  # round 1: the red team task's scorer failed in every session
+        out = real_rows(run_dir, unit_id)
+        if unit_id == "g1/round1":
+            for row in out:
+                row.update(excluded="unscored", side_pass=False)
+        return out
+
+    monkeypatch.setattr(exp7_run, "session_rows", rows)
+    cfg = load_config(run_dir_c / "config.yaml")
+    result = exp7_run.run_game(cfg, run_dir_c, 1)
+    first = result["rounds"][0]
+    assert first["empty"] is False and first["no_change"] is True and first["unscored"] == 4 and first["version"] == "v0"
+    assert [r["empty"] for r in result["rounds"]] == [False, True, True] and result["stopped_after_round"] == 3
+    assert "blue" not in [c[1] for c in fakes.names("agent")] and result["final"] == "v0"
 
 
 def test_exp7c_a_restarted_round_skips_its_judge_step(run_dir_c, monkeypatch):
