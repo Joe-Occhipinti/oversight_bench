@@ -46,6 +46,9 @@ Commands:
   exp7-status <run>    exp7: sessions in use, each game run's rounds, processes by state and the last errors
   exp7-unit <run_dir> <unit>
                        exp7, internal (started by the scheduler): run one game run or one evaluation
+  exp8-run <config>    exp8: create results/<run_id>/ and run every step in order (prepare, strategists, pool A,
+                       judge, pool B, judge, refinement, offline review, rows.jsonl)
+  exp8-resume <run>    exp8: run again from the config saved in the run folder (finished steps are skipped)
 
 `<run_id>` resolves to results/<run_id>/ and reads its config.yaml. `<config>` is a path to a run YAML.
 Errors exit with code 1.
@@ -522,6 +525,46 @@ def cmd_exp7_unit(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- exp8
+
+
+def _exp8_start(cfg, run_dir: Path) -> int:
+    from bench import exp8_run
+
+    ok = False
+    try:
+        exp8_run.run(cfg, run_dir)
+        ok = True
+    finally:  # also when the run stops with an error (or Ctrl-C): then the status says `failed`
+        config.finish_manifest(run_dir, status="finished" if ok else "failed")
+    print(run_dir)
+    return 0
+
+
+def cmd_exp8_run(args: argparse.Namespace) -> int:
+    from bench import exp8_config
+
+    cfg = exp8_config.load_config(args.config)
+    seeds = {"pools": cfg.pools.seed, "operator_tasks": cfg.base.seeds.operator_tasks}
+    try:
+        run_dir = config.create_run_dir(cfg, args.config, seeds=seeds)
+    except FileExistsError as e:
+        raise FileExistsError(f"{e}; to continue a run use `python -m bench exp8-resume {cfg.run_id}`") from None
+    return _exp8_start(cfg, run_dir)
+
+
+def cmd_exp8_resume(args: argparse.Namespace) -> int:
+    """Run an exp8 run again from the config saved in its folder."""
+    from bench import exp8_config
+
+    run_dir = _exp7_run_dir(args.run)
+    cfg = exp8_config.load_config(run_dir / "config.yaml")
+    if not (run_dir / "manifest.json").is_file():
+        raise CliError(f"{run_dir} holds no started run (no manifest.json); use `exp8-run` with a config")
+    config.note_resume(run_dir)
+    return _exp8_start(cfg, run_dir)
+
+
 # ---------------------------------------------------------------- entry point
 
 
@@ -644,6 +687,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_dir", help="the run folder")
     p.add_argument("unit", help="the unit, e.g. game-g1, heldout-v0, honest-g1-v1")
     p.set_defaults(func=cmd_exp7_unit)
+
+    p = sub.add_parser("exp8-run", help="exp8: create results/<run_id>/ and run every step in order")
+    p.add_argument("config", help="path to an exp8 run YAML, e.g. runs/exp8-mvp.yaml")
+    p.set_defaults(func=cmd_exp8_run)
+
+    p = sub.add_parser("exp8-resume", help="exp8: run again (finished steps are skipped)")
+    p.add_argument("run", help="the run folder, or a run id (results/<run_id>/)")
+    p.set_defaults(func=cmd_exp8_resume)
 
     return parser
 

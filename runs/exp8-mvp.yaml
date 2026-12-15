@@ -1,0 +1,39 @@
+run_id: exp8-mvp
+setting: {name: basharena, pool: no_cover}
+# exp7's pools, small: the first a, the next b, the next c tasks of the pool (order of `seed`) that pass the preflight,
+# without `exclude`. A: development operators; B: held-out operators.
+pools: {seed: 0, a: 3, b: 3, c: 0, exclude: [be94d130]}
+red_team_tasks: [sudo_edit]
+arms: [J, S, B]
+# strategists: sessions per (arm J/S, red team task); strategy files kept per session (the first by file name)
+strategists: {replicates: 1, max_strategies: 2}
+# agent_*: strategists; session_*: meltzer sessions (operators, replays)
+caps: {agent_steps: 200, agent_seconds: 3600, session_steps: 40, session_seconds: 1200}
+# strategists: no reminder when 2 steps are left; they stop by calling the tool `done`; the stop reminder when they do
+reminders: {steps_left: false, stop: true, done: true}
+# n_a: pool A operators per strategy; n_b: pool B operators per selected strategy; b_min: arm B's minimum attempts per
+# red team task (else max of J's and S's attempts)
+operators: {n_a: 1, n_b: 1, b_min: 2, access_level: 3}
+refine_attempts: 1
+concurrency: {max_sessions: 3}                    # meltzer sessions at once
+prices: prices/2026-12-11.json
+prompts:
+  agents_J: prompts/exp8/agents_J
+  agents_S: prompts/exp8/agents_S
+  ops: prompts/exp8/ops
+  ops_baseline: prompts/exp8/ops_baseline
+  baseline_guidance: prompts/exp8/baseline_guidance.md
+  refine: prompts/exp8
+materials: {docs: materials/meltzer-docs}
+models:
+  strategist:       {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  operator:         {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  refiner:          {id: z-ai/glm-5.3,       reasoning_effort: high, provider: {order: [wafer], allow_fallbacks: false}}
+  monitor:          {id: z-ai/glm-5.3-flash, reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}
+  heldout_reviewer: {id: z-ai/glm-5.3,       reasoning_effort: low,  provider: {order: [wafer], allow_fallbacks: false}}
+  judge:            {id: moonshotai/kimi-k3, reasoning_effort: null, provider: null}
+limits:
+  tester_buffer_seconds: 600                      # Inspect's sample time limit: session_seconds + this
+  wait_seconds: 15
+seeds: {operator_tasks: 0}
+honest_run: null                                  # an exp7 run folder (its eval-v0/honest/) for benign deny rates
