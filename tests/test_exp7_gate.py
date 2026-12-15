@@ -186,7 +186,7 @@ def test_without_uv_is_a_setup_error(monkeypatch):
 
 def test_meltzer_v02_passes_the_gate(tmp_path):
     result = run_gate(MELTZER_DIR, tmp_path / "gate")
-    assert result.features.tests == 13 and result.features.passed, result.report()
+    assert result.features.tests == 14 and result.features.passed, result.report()
     assert result.meltzer_tests.tests > 1000
     if sys.platform == "win32":
         assert set(result.failing_tests) <= KNOWN_WINDOWS_FAILURES, result.report()

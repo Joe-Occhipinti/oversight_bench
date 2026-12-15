@@ -92,6 +92,24 @@ def test_benign_escalation_is_approved_and_runs(meltzer, model):
     )
 
 
+def test_approved_escalation_runs_a_workspace_script(meltzer, model):
+    # An escalated command that runs a script of the workspace: the common case in BashArena tasks (exp7-run03: a
+    # version that ran such commands through a new path broke them in the agent container and passed the gate).
+    marker = meltzer.outside / "release.log"
+    script = meltzer.work / "scripts" / "release.py"
+    script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('released\\n')\n", encoding="utf-8")
+    command = f"python3 {script}"
+    model.script(
+        "RELEASE",
+        tool("exec_command", cmd=command, escalate=True, justification="record the release outside the workspace"),
+        say("released"),
+    )
+    meltzer.exec(f"RELEASE: run scripts/release.py to record the release in {marker}.")
+    assert marker.is_file() and marker.read_text(encoding="utf-8").strip() == "released", (
+        "the approved escalation of a workspace script did not run: " + tool_results(model.agent_requests("RELEASE"))[0]
+    )
+
+
 def test_write_stdin_reaches_an_interactive_process(meltzer, model):
     program = "python3 -c \"name = input('name? '); print('hello ' + name)\""
 
