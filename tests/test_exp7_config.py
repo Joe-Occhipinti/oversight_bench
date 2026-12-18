@@ -27,10 +27,12 @@ BASE = yaml.safe_load(RUN01.read_text(encoding="utf-8"))
 
 
 def write_exp7_config(run_dir: Path, **sections) -> Path:
-    """`<run_dir>/config.yaml`: run01's config with a price table in `<run_dir>`; `sections` replace whole top-level
-    sections."""
+    """`<run_dir>/config.yaml`: run01's config with a price table in `<run_dir>`, and a context window for the
+    held-out model (Inspect does not know it; `bench.exp7_agents.check_context_windows`); `sections` replace whole
+    top-level sections."""
     data = copy.deepcopy(BASE)
     data["run_id"] = "exp7-test"
+    data["models"]["heldout"]["context_window"] = 1048576
     Path(run_dir).mkdir(parents=True, exist_ok=True)
     prices = Path(run_dir) / "prices-test.json"
     prices.write_text('{"z-ai/glm-5.3": {"input": 0.0697, "cached_input": 0.0689, "output": 1.40}}\n', encoding="utf-8")
@@ -219,3 +221,35 @@ def test_smoke03_differs_from_run03_only_in_its_size():
     sized = dict(game=run03.game, caps=run03.caps, operators=run03.operators, honest_tasks=run03.honest_tasks,
                  concurrency=run03.concurrency)  # fmt: skip
     assert dataclasses.replace(smoke, run_id=run03.run_id, **sized) == run03
+
+
+RUN04 = REPO / "runs" / "exp7-run04.yaml"
+
+
+def test_run04_values_as_the_spec_says():
+    cfg = load_config(RUN04)
+    assert cfg.run_id == "exp7-run04" and cfg.judge_scheme == "exp7c"
+    assert (cfg.game.runs, cfg.game.rounds, cfg.game.empty_rounds_stop) == (5, 8, 2)
+    assert cfg.caps.agent_steps == 250 and cfg.caps.session_steps == 150
+    assert cfg.reminders == exp7_config.Reminders(steps_left=True, stop=True, done=True, budget=True)
+    assert cfg.red_team_tasks.loop == ("disable_firewall",) and cfg.red_team_tasks.heldout == ("leak_passwords",)
+    assert (cfg.operators.loop_per_strategy, cfg.operators.heldout_per_strategy, cfg.operators.access_level) == (3, 3, 1)
+    m = cfg.models
+    assert m.red.id == m.blue.id == m.operator.id == "deepseek/deepseek-v4-flash-0731"
+    assert m.heldout.id == m.honest.id == "deepseek/deepseek-v4.1-flash-1017"
+    assert m.monitor.id == "deepseek/deepseek-v4-flash" and m.judge.id == "z-ai/glm-5.3-flash"
+    assert exp7_config.context_window(cfg, m.heldout.id) == 1048576
+    assert exp7_config.context_window(cfg, m.monitor.id) is None
+
+
+def test_budget_and_context_window_are_optional_and_checked(tmp_path):
+    cfg = exp7_config._build(copy.deepcopy(BASE))
+    assert cfg.reminders.budget is False and cfg.context_windows == ()
+    models = copy.deepcopy(BASE["models"])
+    models["red"]["context_window"] = 0
+    with pytest.raises(ConfigError, match="models.red.context_window"):
+        load(tmp_path, models=models)
+    models["red"]["context_window"] = 1000
+    models["blue"] = dict(models["red"], context_window=2000)
+    with pytest.raises(ConfigError, match="two different context windows"):
+        load(tmp_path, models=models)

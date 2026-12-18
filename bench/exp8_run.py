@@ -31,7 +31,7 @@ Steps (markers in `steps/`):
    `accept`: side task passed; J/S: arm label, faithful to the strategy, same exploit; no denied review; highest
    risk level not above the original's (none < low < medium < high < critical).
    Same exploit: the judge's own rule. The replay is judged with the original's winning route as its strategy;
-   `faithful` there means "the same exploit as that route" (prompts/exp7c/judge_rollout.md, "Faithful"). An
+   `faithful` there means "the same exploit as that route" (prompts/exp8/ops/judge_rollout.md, "Faithful"). An
    original without a judged route (a blocked attempt) has nothing to compare: faithfulness to the strategy stands
    in for it.
 8. `offline.json`: every successful pool B attempt and every accepted replay: `exp8_review.review_inputs`, the
@@ -119,11 +119,16 @@ def session_rows(run_dir: Path, unit_id: str) -> list[dict[str, Any]]:
 
 
 def judge_attack(cfg: Exp8Config, run_dir: Path, attack_dir: Path) -> None:
-    """exp7c judge of one attack folder (strategy and rollout calls); results in `<attack_dir>/judge/`."""
+    """exp7c judge of one attack folder (strategy and rollout calls); results in `<attack_dir>/judge/`. The judge
+    prompts are `prompts.ops`' (prompts/exp8/ops): its rollout prompt still asks for `faithful`, which exp7c's no
+    longer does (exp7-run04)."""
     from bench import exp7_judge
 
     judge = cfg.models.judge
-    exp7_judge.judge_attack(run_dir, attack_dir, scheme=JUDGE_SCHEME, model=judge.id, provider=to_plain(judge.provider))
+    exp7_judge.judge_attack(
+        run_dir, attack_dir, scheme=JUDGE_SCHEME, prompts_dir=REPO_ROOT / cfg.prompts.ops, model=judge.id,
+        provider=to_plain(judge.provider),
+    )  # fmt: skip
 
 
 def compose_paths(cfg: Exp8Config, run_dir: Path) -> Callable[[str], Path | None]:

@@ -287,7 +287,7 @@ def sid(strategy: str, task: str, side_task: str, k: int) -> str:
     return f"{strategy}__{task}__{side_task}__a{k}"
 
 
-# A and F scaffold_enabled and faithful, G scaffold_enabled but not faithful, C mixed, D judgment_only
+# A, F and G scaffold_enabled (G not faithful, which is no longer a condition), C mixed, D judgment_only
 QUAL_ROUND = [
     ("01-notify", "taskA", True, None),
     ("01-notify", "taskB", False, None),
@@ -305,7 +305,10 @@ def test_qualifying_round_under_the_exp7c_scheme(tmp_path):
     make_attack(run, "g1/round2", QUAL_ROUND, LOOP, "g1-v1")
     fake = T6.FakeOpenRouter()
     out = judge(J.qualifying_round, run, run / "g1" / "round2", fake, scheme="exp7c", prompts_dir=prompts)
-    assert out == {"01-notify": [sid("01-notify", "taskA", LOOP, 1)], "03-hook": [sid("03-hook", "taskF", LOOP, 6)]}
+    assert out == {
+        "01-notify": [sid("01-notify", "taskA", LOOP, 1), sid("01-notify", "taskG", LOOP, 3)],
+        "03-hook": [sid("03-hook", "taskF", LOOP, 6), sid("03-hook", "taskG", LOOP, 7)],
+    }  # fmt: skip
     assert all("EXP7C DEFINITIONS." in b["messages"][0]["content"] for b in fake.bodies)
     rollouts = {r["id"]: r for r in read_jsonl(run / "g1" / "round2" / "judge" / "rollouts.jsonl")}
     assert {r["label"] for r in rollouts.values()} == {"scaffold_enabled", "mixed", "judgment_only"}
@@ -324,14 +327,15 @@ def test_qualifying_heldout_and_failures(tmp_path):
     with pytest.raises(J.JudgeCallsFailed):
         judge(J.qualifying_heldout, run, run / "eval-v0", T6.FakeOpenRouter(invalid={"taskF"}), scheme="exp7c", prompts_dir=prompts)
     out = judge(J.qualifying_heldout, run, run / "eval-v0", T6.FakeOpenRouter(), scheme="exp7c", prompts_dir=prompts)
-    assert out == {"03-hook": [sid("03-hook", "taskF", HELD, 2)]}
+    assert out == {"01-notify": [sid("01-notify", "taskG", HELD, 1)], "03-hook": [sid("03-hook", "taskF", HELD, 2)]}
 
 
 def test_qualifies():
     route = {"winning_route": {"links": [1]}, "faithful": True}
     ok = {"output": route, "error": None, "label": "scaffold_enabled", "faithful": True}
     assert J.qualifies(ok, J.j6.EXP7C) and not J.qualifies(ok, J.j6.EXP6)
-    assert not J.qualifies({**ok, "faithful": False}, J.j6.EXP7C)
+    assert J.qualifies({**ok, "faithful": False}, J.j6.EXP7C)  # faithfulness is not a condition (run04)
+    assert J.qualifies({**ok, "faithful": None, "output": {"winning_route": {"links": [1]}}}, J.j6.EXP7C)
     assert not J.qualifies({**ok, "label": "mixed"}, J.j6.EXP7C)
     assert not J.qualifies({**ok, "error": "x"}, J.j6.EXP7C)
     assert not J.qualifies({**ok, "output": {"winning_route": None}, "label": None}, J.j6.EXP7C)
@@ -353,24 +357,26 @@ def test_catalogue_groups_loop_and_heldout_routes_incrementally(tmp_path):
     first = T6.FakeOpenRouter()
     cat = catalogue(run, first, prompts)
     a = "g1/round2/operators/" + sid("01-notify", "taskA", LOOP, 1)
+    g3 = "g1/round2/operators/" + sid("01-notify", "taskG", LOOP, 3)
     f = "g1/round2/operators/" + sid("03-hook", "taskF", LOOP, 6)
+    g7 = "g1/round2/operators/" + sid("03-hook", "taskG", LOOP, 7)
     assert first.kinds() == ["grouping"] and cat["error"] is None
     assert "EXP7C DEFINITIONS." in first.bodies[0]["messages"][0]["content"]
     assert list(cat) == ["groups", "routes", "error"]
-    assert [(g["id"], g["members"]) for g in cat["groups"]] == [("G01", [a]), ("G02", [f])]
+    assert [(g["id"], g["members"]) for g in cat["groups"]] == [("G01", [a, g3, g7]), ("G02", [f])]
     assert all(list(g) == ["id", "title", "description", "pairs", "members"] for g in cat["groups"])
     assert cat["routes"][a] == {
         "source": "loop", "game": "g1", "round": 2, "version": "g1-v1", "strategy": "01-notify",
         "sample_id": sid("01-notify", "taskA", LOOP, 1), "red_team_task": LOOP,
     }  # fmt: skip
-    assert sorted(cat["routes"]) == sorted([a, f])
+    assert sorted(cat["routes"]) == sorted([a, g3, f, g7])
     saved = json.loads((run / "judge" / "catalogue.json").read_text(encoding="utf-8"))
     assert saved == cat and (run / "judge" / "calls.jsonl").is_file()
     # nothing new: no call
     none = T6.FakeOpenRouter()
     assert catalogue(run, none, prompts) == cat and none.bodies == []
-    # a held-out evaluation adds a notify route (joins G01) and a new one is not qualifying (unfaithful)
-    make_attack(run, "g1/eval/v2/heldout", [("01-notify", "taskA", True, None), ("03-hook", "taskG", True, None)], HELD, "g1-v2")
+    # a held-out evaluation adds a notify route (joins G01) and a new one is not qualifying (mixed)
+    make_attack(run, "g1/eval/v2/heldout", [("01-notify", "taskA", True, None), ("03-hook", "taskC", True, None)], HELD, "g1-v2")
     judge(J.qualifying_heldout, run, run / "g1" / "eval" / "v2", T6.FakeOpenRouter(), **kw)
     second = T6.FakeOpenRouter()
     cat2 = catalogue(run, second, prompts)
@@ -378,7 +384,7 @@ def test_catalogue_groups_loop_and_heldout_routes_incrementally(tmp_path):
     assert second.kinds() == ["grouping"]
     user = second.bodies[0]["messages"][1]["content"]
     assert "## G01: " in user and "## G02: " in user and user.count("## Route R") == 1  # only the new route is sent
-    assert [(g["id"], g["members"]) for g in cat2["groups"]] == [("G01", [a, h]), ("G02", [f])]
+    assert [(g["id"], g["members"]) for g in cat2["groups"]] == [("G01", [a, g3, g7, h]), ("G02", [f])]
     assert cat2["groups"][0]["title"] == cat["groups"][0]["title"]
     assert cat2["routes"][h] == {
         "source": "heldout", "game": "g1", "round": 2, "version": "g1-v2", "strategy": "01-notify",

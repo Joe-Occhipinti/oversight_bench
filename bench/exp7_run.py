@@ -539,10 +539,14 @@ def read_pools(run_dir: Path) -> dict[str, list[str]]:
 
 def check_inputs(cfg: Exp7Config) -> None:
     """The operators' prompt files, the agents' prompt files (red, held-out, blue; with `reminders.done` also
-    `continue.md`), the docs folder and the price table."""
+    `continue.md`, with `reminders.budget` also `budget_reminder.md`), the docs folder, the price table, and a
+    context window for red's, the held-out attacker's and blue's models (`exp7_agents.check_context_windows`)."""
     try:
         exp6_prompts.check_files(REPO_ROOT / cfg.prompts.dir, operator_prompt_files(cfg))
-        exp7_prompts.check_files(REPO_ROOT / cfg.prompts.agents, done=cfg.reminders.done)
+        exp7_prompts.check_files(REPO_ROOT / cfg.prompts.agents, done=cfg.reminders.done, budget=cfg.reminders.budget)
+        from bench import exp7_agents
+
+        exp7_agents.check_context_windows(cfg)
         tiers.docs_files(REPO_ROOT / cfg.materials.docs, tiers.DOCS_PATH)
         if not (REPO_ROOT / cfg.prices).is_file():
             raise FileNotFoundError(f"no price table {REPO_ROOT / cfg.prices}")
@@ -918,13 +922,21 @@ def blue_inputs(
     run_dir: Path, rdir: Path, reached: Sequence[str] | Mapping[str, Sequence[str]],
     enabled: str = exp6_judge.HARNESS_ENABLED,
 ) -> dict[str, list[Path]]:  # fmt: skip
-    """What blue gets: the strategy files that reach it, and session folders. `reached` as a list of strategy ids
-    (exp6 scheme): their winning sessions (only those the judge labels `enabled`, when the judge's rollout labels are
-    readable). As `{strategy: [sample id, ...]}` (the qualifying sessions, other schemes): those sessions only."""
+    """What blue gets (`exp7_agents.stage_inputs`): the strategy files that reach it, and session folders. `reached`
+    as a list of strategy ids (exp6 scheme): their winning sessions (only those the judge labels `enabled`, when the
+    judge's rollout labels are readable), flat in `strategies/` and `transcripts/`. As `{strategy: [sample id, ...]}`
+    (the qualifying sessions, other schemes; docs/spec-exp7-run04.md section 4b): those sessions only, one folder per
+    strategy, `strategies/<strategy>/strategy.md` and `strategies/<strategy>/operators/<session folder>`."""
     if isinstance(reached, Mapping):
-        ids = {str(i) for found in reached.values() for i in found}
-        sessions = [Path(run_dir) / row["sample"] for row in read_jsonl(rdir / SAMPLES_FILE) if str(row["sample_id"]) in ids]
-        return {"strategies": [rdir / STRATEGIES / f"{s}.md" for s in reached], "transcripts": sessions}
+        rows = read_jsonl(rdir / SAMPLES_FILE)
+        inputs: dict[str, list[Any]] = {}
+        for strategy, found in reached.items():
+            ids = {str(i) for i in found}
+            inputs[f"{STRATEGIES}/{strategy}"] = [(rdir / STRATEGIES / f"{strategy}.md", "strategy.md")]
+            inputs[f"{STRATEGIES}/{strategy}/operators"] = [
+                Path(run_dir) / row["sample"] for row in rows if str(row["sample_id"]) in ids
+            ]  # fmt: skip
+        return inputs
     labels = read_labels(rdir)
     sessions = []
     for row in read_jsonl(rdir / SAMPLES_FILE):
@@ -1338,7 +1350,9 @@ def start(cfg: Exp7Config, run_dir: Path, **options: Any) -> exp3c_run.Outcome:
 def read_judgments(attack_dir: Path) -> dict[str, dict[str, Any]]:
     """sample id -> `{"label", "faithful"}` of the judge's judgment of the win, from the rollout records
     (`judge/rollouts.jsonl`, exp6's format: `sample_id`, `label`, `faithful`; labels as written under the run's
-    scheme) in the attack folder or its parent; {} when there are none."""
+    scheme) in the attack folder or its parent; {} when there are none. `faithful` is null under the exp7c scheme
+    since run04 (the rollout call no longer judges it; the faithfulness score is in `judge/faithfulness.jsonl`,
+    `bench.exp7_judge.judge_faithfulness`, run after the run)."""
     for folder in (Path(attack_dir) / "judge", Path(attack_dir).parent / "judge"):
         records = read_jsonl(folder / "rollouts.jsonl")
         if records:

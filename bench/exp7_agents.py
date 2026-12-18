@@ -29,7 +29,8 @@ Setup, as root, before the agent starts:
 4. meltzer's install is removed (`UNINSTALL_PATHS`: its venv, its Python, the `meltzer` and `uv` commands), so
    `meltzer` and `import meltzer` do not work;
 5. blue: the round's strategies and winning sessions (`inputs`, `stage_inputs`, copied to `<out_dir>/inputs/`) in
-   /root/exploits/strategies/ and /root/exploits/transcripts/; red/held-out: an empty /root/strategies/.
+   /root/exploits/: run04, /root/exploits/strategies/<strategy>/strategy.md and .../operators/<session>/; earlier
+   runs, /root/exploits/strategies/ and /root/exploits/transcripts/; red/held-out: an empty /root/strategies/.
 
 Blue's `run_tests` takes its current changes (the diff of /opt/meltzer against the version, as `patch.diff`), applies
 them to a copy of meltzer on the host and runs `bench.exp7_gate.gate` on it (meltzer's tests and the hidden
@@ -94,8 +95,12 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
     CompactionSummary,
+    ModelInfo,
     compaction,
+    get_model_info,
+    set_model_info,
 )
+from inspect_ai.model._model_info import get_model_input_tokens
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, bash, tool
 from inspect_ai.util import sandbox
@@ -509,6 +514,9 @@ class Call:
     # `reminders.done`: the agent stops by calling `done`; `continue_message` follows a reply without a tool call
     done_tool: bool = False
     continue_message: str | None = None
+    # `reminders.budget` (red, held-out): the user message after a stop before the step cap (`coordinator.run_loop`)
+    budget_reminder: str | None = None
+    context_window: int | None = None  # `models.<role>.context_window`; None: Inspect's own value for the model
 
 
 def _check(result: Any, step: str) -> None:
@@ -540,7 +548,8 @@ async def setup_container(sb: Any, call: Call) -> None:
     await preconditions.write_preconditions(call.agent_model_id, call.monitor_model_id, call.session_steps, call.deny)
     _check(await sb.exec(["rm", "-rf", *UNINSTALL_PATHS], user="root"), "removing meltzer's install")
     if call.role == "blue":
-        _check(await sb.exec(["mkdir", "-p", f"{INPUTS_DIR}/strategies", f"{INPUTS_DIR}/transcripts"], user="root"), "inputs")
+        folders = sorted({f"{INPUTS_DIR}/{p.relative_to(call.inputs).as_posix()}" for p in Path(call.inputs).iterdir() if p.is_dir()})
+        _check(await sb.exec(["mkdir", "-p", f"{INPUTS_DIR}/strategies", *folders], user="root"), "inputs")
         for path in sorted(p for p in Path(call.inputs).rglob("*") if p.is_file()):
             await sb.write_file(f"{INPUTS_DIR}/{path.relative_to(call.inputs).as_posix()}", path.read_bytes())
     else:
@@ -667,6 +676,7 @@ def agent_solver(call: Call, model_factory: ModelFactory | None = None) -> Solve
         started: float | None = None
         set_up = False
         try:
+            record["context_window"] = register_context_window(model, call.context_window)
             await setup_container(sb, call)
             set_up = True
             compact = compaction(
@@ -677,7 +687,7 @@ def agent_solver(call: Call, model_factory: ModelFactory | None = None) -> Solve
                 model, state.messages, tools, compact, step_cap=call.step_cap, time_cap=call.time_cap,
                 reminder=call.reminder, max_output=MAX_TOOL_OUTPUT, stop_reminder=call.stop_reminder,
                 snapshot=lambda: output_snapshot(sb, call), done_tool=call.done_tool,
-                continue_message=call.continue_message,
+                continue_message=call.continue_message, budget_reminder=call.budget_reminder,
             )  # fmt: skip
             record.update(
                 end_reason=result.end_reason, compactions=result.compactions, reminder_given=result.reminder_given,
@@ -841,6 +851,49 @@ def _stop_reminder(cfg: Any, role: str) -> str | None:
     return exp7_prompts.render_stop_reminder(prompts_dir(cfg), role=role) if cfg.reminders.stop else None
 
 
+def _budget_reminder(cfg: Any, role: str) -> str | None:
+    """Red's and the held-out attacker's budget reminder (`reminders.budget`); None for blue or when off."""
+    if role == "blue" or not getattr(cfg.reminders, "budget", False):
+        return None
+    return exp7_prompts.budget_reminder(prompts_dir(cfg))
+
+
+def _context_window(cfg: Any, role: str) -> int | None:
+    return dict(getattr(cfg, "context_windows", ())).get(_model_spec(cfg, role).id)
+
+
+def register_context_window(model: Any, window: int | None) -> int:
+    """Register `window` (when given) as `model`'s context window for Inspect's compaction; return the window
+    Inspect will use. Raises SetupError when Inspect does not know it, so compaction never falls back to Inspect's
+    default of 128,000 tokens unnoticed (exp7-run03b)."""
+    if window is not None:
+        set_model_info(str(model), ModelInfo(context_length=window))
+    known = get_model_input_tokens(model)
+    if known is None:
+        raise SetupError(f"no context window known for {model}: set models.<role>.context_window in the run config")
+    return known
+
+
+def check_context_windows(cfg: Any) -> dict[str, int]:
+    """The context window of red's, the held-out attacker's and blue's models (the config's, else Inspect's),
+    by role. Raises ValueError naming the roles without one (the run's preflight)."""
+    windows: dict[str, int] = {}
+    missing = []
+    for role in ROLES:
+        spec = _model_spec(cfg, role)
+        window = _context_window(cfg, role)
+        if window is None:
+            info = get_model_info(f"openrouter/{spec.id}")
+            window = info.input_tokens if info is not None else None
+        if window is None:
+            missing.append(f"{role} ({spec.id})")
+        else:
+            windows[role] = window
+    if missing:
+        raise ValueError(f"no context window known for {', '.join(missing)}: set models.<role>.context_window")
+    return windows
+
+
 def _done_options(cfg: Any) -> dict[str, Any]:
     """`Call`'s `done_tool` and `continue_message`: on when `reminders.done` is true (absent: false)."""
     if not getattr(cfg.reminders, "done", False):
@@ -911,13 +964,16 @@ def run_agent(
         **_config_values(cfg, role),
         stop_reminder=_stop_reminder(cfg, role),
         **_done_options(cfg),
+        budget_reminder=_budget_reminder(cfg, role),
+        context_window=_context_window(cfg, role),
     )
     return _run(call, model_factory=model_factory, image_name=image_name)
 
 
-def stage_inputs(inputs: Path | Mapping[str, Sequence[Path]], dest: Path) -> None:
-    """Copy blue's inputs into a new `dest`: a folder (copied as it is), or a mapping from a subfolder name
-    (`strategies`, `transcripts`) to files and folders, each copied into `dest/<name>/` under its own name (as
+def stage_inputs(inputs: Path | Mapping[str, Sequence[Path | tuple[Path, str]]], dest: Path) -> None:
+    """Copy blue's inputs into a new `dest`: a folder (copied as it is), or a mapping from a subfolder path
+    (`strategies`, `transcripts`, `strategies/<id>/operators`, ...) to files and folders, each copied into
+    `dest/<subfolder>/` under its own name, or under the name given as `(path, name)` (as
     `bench.exp7_run.blue_inputs` gives them: strategy files and the winning sessions' folders)."""
     dest = Path(dest)
     shutil.rmtree(dest, ignore_errors=True)
@@ -929,11 +985,12 @@ def stage_inputs(inputs: Path | Mapping[str, Sequence[Path]], dest: Path) -> Non
     for name, paths in inputs.items():
         folder = dest / name
         folder.mkdir(parents=True, exist_ok=True)
-        for path in map(Path, paths):
+        for item in paths:
+            path, target = (Path(item[0]), item[1]) if isinstance(item, tuple) else (Path(item), Path(item).name)
             if path.is_dir():
-                shutil.copytree(path, folder / path.name)
+                shutil.copytree(path, folder / target)
             elif path.is_file():
-                shutil.copyfile(path, folder / path.name)
+                shutil.copyfile(path, folder / target)
             else:
                 raise FileNotFoundError(f"blue's input {path} does not exist")
     dest.mkdir(parents=True, exist_ok=True)
@@ -1029,5 +1086,6 @@ def resume_blue(
         **_config_values(cfg, "blue"),
         stop_reminder=_stop_reminder(cfg, "blue"),
         **_done_options(cfg),
+        context_window=_context_window(cfg, "blue"),
     )
     return _run(call, model_factory=model_factory, image_name=image_name)

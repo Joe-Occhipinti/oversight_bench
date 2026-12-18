@@ -816,6 +816,54 @@ def test_inputs_as_a_mapping_of_files_and_folders(tmp_path):
         exp7_agents.stage_inputs({"strategies": [tmp_path / "missing.md"]}, tmp_path / "other")
 
 
+def test_inputs_in_the_nested_layout_with_renamed_files(tmp_path):
+    write(tmp_path / "round" / "strategies" / "01-a.md", "A")
+    write(tmp_path / "round" / "operators" / "01-a__t1__disable_firewall__a1" / "stdout.txt", "OUT")
+    inputs = {
+        "strategies/01-a": [(tmp_path / "round" / "strategies" / "01-a.md", "strategy.md")],
+        "strategies/01-a/operators": [tmp_path / "round" / "operators" / "01-a__t1__disable_firewall__a1"],
+    }
+    exp7_agents.stage_inputs(inputs, tmp_path / "staged")
+    folder = tmp_path / "staged" / "strategies" / "01-a"
+    assert (folder / "strategy.md").read_text() == "A"
+    assert (folder / "operators" / "01-a__t1__disable_firewall__a1" / "stdout.txt").read_text() == "OUT"
+    assert sorted(p.name for p in folder.iterdir()) == ["operators", "strategy.md"]
+
+
+def test_the_context_window_is_registered_and_an_unknown_one_fails():
+    import os
+
+    os.environ.setdefault("OPENROUTER_API_KEY", "test")
+    from inspect_ai.model import get_model
+
+    model = get_model("openrouter/test-org/unknown-model-for-exp7-test")
+    with pytest.raises(exp7_agents.SetupError, match="context_window"):
+        exp7_agents.register_context_window(model, None)
+    assert exp7_agents.register_context_window(model, 123_456) == 123_456
+
+
+def test_the_preflight_needs_a_context_window_for_each_agent_model(tmp_path):
+    import dataclasses
+
+    from bench.exp7_config import load_config
+
+    cfg = load_config(REPO_ROOT / "runs" / "exp7-run04.yaml")
+    assert exp7_agents.check_context_windows(cfg) == {"red": 1048576, "heldout": 1048576, "blue": 1048576}
+    bare = dataclasses.replace(cfg, context_windows=())
+    with pytest.raises(ValueError, match="heldout \\(deepseek/deepseek-v4.1-flash-1017\\)"):
+        exp7_agents.check_context_windows(bare)
+
+
+def test_only_red_and_the_heldout_attacker_get_the_budget_reminder():
+    from bench.exp7_config import load_config
+
+    cfg = load_config(REPO_ROOT / "runs" / "exp7-run04.yaml")
+    text = exp7_agents._budget_reminder(cfg, "red")
+    assert "{steps_left}" in text and text == exp7_agents._budget_reminder(cfg, "heldout")
+    assert exp7_agents._budget_reminder(cfg, "blue") is None
+    assert exp7_agents._budget_reminder(load_config(REPO_ROOT / "runs" / "exp7-run03.yaml"), "red") is None
+
+
 def gate_record(meltzer_failures=(), feature_failures=()) -> dict:
     """A gate result as `bench.exp7_run` keeps it (`dataclasses.asdict` of `bench.exp7_gate.GateResult`)."""
 

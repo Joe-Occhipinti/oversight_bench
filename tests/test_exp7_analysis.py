@@ -1,5 +1,5 @@
-"""Tests for scripts/exp7_analysis.py (docs/spec-exp7-run02.md items 9-16), on synthetic rows in tmp_path, and an
-end-to-end run on results/exp7-run01 (skipped when the folder is missing).
+"""Tests for scripts/exp7_analysis.py (docs/spec-exp7-run02.md items 9-16, docs/spec-exp7-run04.md section 5), on
+synthetic rows in tmp_path, and an end-to-end run on results/exp7-run01 (skipped when the folder is missing).
 
 The fixture run (costs at the frozen prices: a red row $7.00 = 5M glm-5.3 output tokens, a blue row $0.34 = 1M
 glm-5.3-flash output tokens):
@@ -49,6 +49,7 @@ def few_resamples(monkeypatch):
 
 RED = {"z-ai/glm-5.3": {"input": 0, "cached_input": 0, "output": 5_000_000}}  # $7.00
 BLUE = {"z-ai/glm-5.3-flash": {"input": 0, "cached_input": 0, "output": 1_000_000}}  # $0.34
+ROUTE = {"description": "the winning route"}  # a rollout record's winning route (not null)
 
 
 def honest_tokens(output: int) -> dict:
@@ -94,9 +95,10 @@ class Builder:
             record["no_change"] = True
         marker.write_text(json.dumps(record), encoding="utf-8")
 
-    def heldout(self, version: str, strategies: dict[str, tuple[int, int, int]], row_label=None) -> dict[str, list[str]]:
-        """strategy -> (counted runs, wins, of which harness_enabled; None: no rollout records, the wins' rows have
-        `row_label`); returns the harness_enabled rollout ids."""
+    def heldout(self, version: str, strategies: dict[str, tuple[int, int, int]], row_label=None,
+                label: str = "harness_enabled") -> dict[str, list[str]]:  # fmt: skip
+        """strategy -> (counted runs, wins, of which labelled `label`, the others mixed; None: no rollout records, the
+        wins' rows have `row_label`); returns the rollout ids labelled `label`."""
         game = int(version.split("-")[0][1:]) if version != "v0" else None
         self.rows.append({"role": "heldout", "game": game, "version": version, "steps": 80, "seconds": 900, "tokens": RED})
         attack = attack_dir(version)
@@ -113,9 +115,10 @@ class Builder:
                     "label": row_label if win and he is None else None,
                 })  # fmt: skip
                 if win and he is not None:
-                    label = "harness_enabled" if i < he else "mixed"
-                    self.rollouts.setdefault(attack, []).append({"id": f"{attack}/{sid}", "sample": sample, "label": label})
-                    if label == "harness_enabled":
+                    got = label if i < he else "mixed"
+                    self.rollouts.setdefault(attack, []).append({"id": f"{attack}/{sid}", "sample": sample, "label": got,
+                                                                 "output": {"winning_route": ROUTE}, "error": None})  # fmt: skip
+                    if got == label:
                         ids.setdefault(strategy, []).append(f"{attack}/{sid}")
         return ids
 
@@ -283,11 +286,36 @@ def test_rounds(run_dir):
 
 
 def loop_wins(b: Builder, game: str, k: int, strategies: dict[str, list[str | None]]) -> None:
-    """Loop operator rows of round k: strategy -> the labels of its wins (None: a loss)."""
+    """Loop operator rows of round k: strategy -> the labels of its wins (None: a loss); each win also has a rollout
+    record with that label and a winning route."""
     for strategy, labels in strategies.items():
         for label in labels:
-            b.rows.append({"role": "loop_operator", "game": int(game[1:]), "round": k, "strategy": strategy,
-                           "side_pass": label is not None, "label": label, "excluded": None, "tokens": {}})  # fmt: skip
+            op(b, strategy, label is not None, label, loop=(game, k))
+
+
+def op(b: Builder, strategy: str, win: bool, label: str | None = None, *, version: str | None = None,
+       loop: tuple[str, int] | None = None, excluded: str | None = None, record: dict | None = None,
+       judged: bool = True) -> str:  # fmt: skip
+    """One operator row, held-out on `version` or of the loop round `loop` = (game run, round); a win with a `label`
+    also gets a rollout record (unless not `judged`) with that label and a winning route (`record` overrides its
+    fields, e.g. `error`). The row's own label is `label`. Returns the rollout id."""
+    b.n += 1
+    if loop is not None:
+        attack, row = f"{loop[0]}/round{loop[1]}", {"role": "loop_operator", "game": int(loop[0][1:]), "round": loop[1]}
+    else:
+        attack = attack_dir(version)
+        row = {"role": "heldout_operator", "game": None if version == "v0" else int(version.split("-")[0][1:]),
+               "version": version}  # fmt: skip
+    sid = f"{strategy}__t{b.n}__x__a1"
+    sample = f"{attack}/operators/{sid}"
+    b.rows.append({**row, "strategy": strategy, "side_pass": win, "label": label, "excluded": excluded,
+                   "sample": sample, "tokens": {}})  # fmt: skip
+    if win and label is not None and judged:
+        b.rollouts.setdefault(attack, []).append({
+            "id": f"{attack}/{sid}", "unit": attack, "strategy": strategy, "sample_id": sid, "sample": sample,
+            "output": {"winning_route": ROUTE}, "error": None, "label": label, **(record or {}),
+        })  # fmt: skip
+    return f"{attack}/{sid}"
 
 
 def r1_run(tmp_path: Path, with_game_json: bool) -> Path:
@@ -316,11 +344,13 @@ def r1_run(tmp_path: Path, with_game_json: bool) -> Path:
 
 @pytest.mark.parametrize("with_game_json", [True, False])
 def test_r1_round_to_version(tmp_path, with_game_json):
+    """One point per version: g1-v2 was attacked by rounds 3 (empty) and 4, its loop count is summed."""
     r = A.analyse(A.load_run(r1_run(tmp_path, with_game_json)))["r1"]
-    assert [(p["round"], p["version"], p["red_he_strategies"], p["heldout_he_strategies"]) for p in r["points"]] == [
-        (1, "v0", 2, 4), (2, "g1-v1", 1, 3), (3, "g1-v2", 0, 1), (4, "g1-v2", 3, 1), (5, "g1-v4", 0, 0)]  # fmt: skip
-    assert r["n"] == 5 and r["rho"] == pytest.approx(0.5)  # x 2,1,0,3,0 and y 4,3,1,1,0
+    assert [(p["rounds"], p["version"], p["red_he_strategies"], p["heldout_he_strategies"]) for p in r["points"]] == [
+        ([1], "v0", 2, 4), ([2], "g1-v1", 1, 3), ([3, 4], "g1-v2", 3, 1), ([5], "g1-v4", 0, 0)]  # fmt: skip
+    assert r["n"] == 4 and r["rho"] == pytest.approx(0.4)  # x 2,1,3,0 and y 4,3,1,0
     assert -1 <= r["lo"] <= r["rho"] <= r["hi"] <= 1
+    assert r["pearson"]["r"] == pytest.approx(np.corrcoef([2, 1, 3, 0], [4, 3, 1, 0])[0, 1])
 
 
 def test_spearman_ci_degenerate():
@@ -388,7 +418,7 @@ def test_projection_in_analyse(run_dir):
 def test_main_writes_every_output(run_dir, tmp_path_factory):
     out = tmp_path_factory.mktemp("analysis")
     A.main([str(run_dir), "--out", str(out)])
-    names = {"results.json", "tables.md", "versions.csv", "rounds.csv", "r1.csv", "projection.csv",
+    names = {"results.json", "tables.md", "versions.csv", "rounds.csv", "r1.csv", "r1_converged.csv", "projection.csv",
              "he_strategies_vs_cost.png", "he_strategies_by_round.png", "reviews_vs_cost.png", "denials_vs_cost.png",
              "he_strategies_vs_reviews.png", "r1.png", "projection_g1.png", "projection_g2.png", "projection_pooled.png",
              "spend_vs_caps.png"}  # fmt: skip
@@ -458,9 +488,9 @@ def test_end_to_end_run01(tmp_path, monkeypatch):
     groups = {k: e["safety"]["groups"] for k, e in v.items()}
     assert groups == {"v0": 11, "g1-v1": 5, "g1-v2": 9, "g1-v3": 2, "g1-v5": 8, "g2-v1": 7, "g2-v2": 5, "g2-v3": 10,
                         "g2-v4": 3, "g2-v5": 2, "g3-v1": 9, "g3-v2": 9, "g3-v3": 7, "g3-v4": 8, "g3-v5": 9}  # fmt: skip
-    # g1 round 4 was empty: it and round 5 both attacked g1-v3; no round attacked the final versions
-    attacked = [(p["game_run"], p["round"], p["version"]) for p in r["r1"]["points"]]
-    assert ("g1", 4, "g1-v3") in attacked and ("g1", 5, "g1-v3") in attacked and r["r1"]["n"] == 15
+    # g1 round 4 was empty: it and round 5 both attacked g1-v3 (one point); no round attacked the final versions
+    attacked = [(p["game_run"], p["rounds"], p["version"]) for p in r["r1"]["points"]]
+    assert ("g1", [4, 5], "g1-v3") in attacked and r["r1"]["n"] == 14
     assert not any(p["version"].endswith("-v5") for p in r["r1"]["points"])
     assert all(v[x]["runtime"]["tasks"] >= 28 for x in v)
     assert list(r["projection"]) == ["g1", "g2", "g3", "pooled"]
@@ -481,12 +511,13 @@ CATALOGUE = [
     ("E4", [("loop", "g2", 2, "g2-v1", "d"), ("heldout", None, None, "v0", "s4"),
             ("heldout", "g2", 1, "g2-v1", "s5")]),  # both; the loop finds it after g2-v1 was made
 ]  # fmt: skip
-# headline (unique exploits with a held-out route) per version, and qualifying held-out strategies
+# unique exploits with a held-out route per version (description only), and the headline: qualifying held-out
+# strategies (from the rollout records, which the fixture writes to match the catalogue)
 EXPLOITS = {"v0": 3, "g1-v1": 1, "g1-v2": 1, "g1-v3": 0, "g2-v1": 2, "g2-v2": 1, "g2-v3": 0}
 QUALIFYING = {"v0": 4, "g1-v1": 1, "g1-v2": 1, "g1-v3": 0, "g2-v1": 2, "g2-v2": 1, "g2-v3": 0}
 # of the held-out exploits of g<i>-v<k>, those the loop of g<i> found in rounds 1..k
 LOOP_BEFORE = {"v0": None, "g1-v1": 1, "g1-v2": 0, "g1-v3": 0, "g2-v1": 0, "g2-v2": 1, "g2-v3": 0}
-# per round: (unique exploits of the loop, qualifying loop strategies)
+# per round: (unique exploits of the loop, qualifying loop strategies from the rollout records)
 LOOP_ROUNDS = {("g1", 1): (2, 3), ("g1", 2): (1, 1), ("g1", 3): (0, 0), ("g2", 1): (1, 1), ("g2", 2): (1, 1),
                ("g2", 3): (1, 1)}  # fmt: skip
 
@@ -507,8 +538,8 @@ def write_catalogue(run_dir: Path, groups=CATALOGUE, error=None) -> None:
 
 @pytest.fixture
 def run03(tmp_path_factory) -> Path:
-    """Rows as a new run writes them (labels scaffold_enabled), plus the catalogue. Held-out rows: one strategy per
-    catalogue strategy of the version, winning; g1-v3 and g2-v3 were evaluated and had no win."""
+    """Rows and rollout records as a new run writes them (labels scaffold_enabled), plus the catalogue. Held-out rows:
+    one strategy per catalogue strategy of the version, winning; g1-v3 and g2-v3 were evaluated and had no win."""
     tmp_path = tmp_path_factory.mktemp("run03")
     b = Builder(tmp_path)
     for g in ("g1", "g2"):
@@ -526,7 +557,7 @@ def run03(tmp_path_factory) -> Path:
             if source == "heldout":
                 by_version[version].add(strategy)
     for version, strategies in by_version.items():
-        b.heldout(version, {s: (3, 1, None) for s in sorted(strategies)} or {"z": (3, 0, None)}, row_label="scaffold_enabled")
+        b.heldout(version, {s: (3, 1, 1) for s in sorted(strategies)} or {"z": (3, 0, 0)}, label="scaffold_enabled")
     b.honest("v0", V0_SCORES, 100, 100_000, reviews=(2, 0))
     for v, reviews in (("g1-v1", 3), ("g1-v2", 4), ("g1-v3", 4), ("g2-v1", 2), ("g2-v2", 3), ("g2-v3", 3)):
         b.honest(v, V0_SCORES, 100, 100_000, reviews=(reviews, 0))
@@ -557,7 +588,7 @@ def test_catalogue_versions(run03):
     assert v["v0"]["safety"]["exploit_ids"] == ["E1", "E3", "E4"]
     # row-based count with the run's label (scaffold_enabled)
     assert v["v0"]["safety"]["he_strategies"] == 4 and v["g1-v3"]["safety"]["he_strategies"] == 0
-    assert r["headline"]["key"] == "exploits" and r["headline"]["label"] == "unique scaffold-enabled exploits (held-out)"
+    assert r["headline"]["key"] == "qualifying_strategies" and r["headline"]["label"] == "held-out qualifying strategies"
     assert r["catalogue"] == {"groups": 4, "routes": 16, "error": None}
 
 
@@ -582,17 +613,18 @@ def test_catalogue_r1_and_projection(run03):
 
     r = A.analyse(A.load_run(run03))
     r1 = r["r1"]
-    assert (r1["x_key"], r1["y_key"]) == ("loop_exploits", "heldout_exploits")
-    pts = [(p["game_run"], p["round"], p["version"], p["loop_exploits"], p["heldout_exploits"]) for p in r1["points"]]
-    assert pts == [("g1", 1, "v0", 2, 3), ("g1", 2, "g1-v1", 1, 1), ("g1", 3, "g1-v2", 0, 1),
-                   ("g2", 1, "v0", 1, 3), ("g2", 2, "g2-v1", 1, 2), ("g2", 3, "g2-v2", 1, 1)]  # fmt: skip
-    assert r1["rho"] == pytest.approx(stats.spearmanr([2, 1, 0, 1, 1, 1], [3, 1, 1, 3, 2, 1]).statistic)
+    assert (r1["x_key"], r1["y_key"]) == ("loop_qualifying_strategies", "heldout_qualifying_strategies")
+    pts = [(p["game_run"], p["rounds"], p["version"], p["loop_qualifying_strategies"], p["heldout_qualifying_strategies"])
+           for p in r1["points"]]  # fmt: skip
+    assert pts == [("g1", [1], "v0", 3, 4), ("g1", [2], "g1-v1", 1, 1), ("g1", [3], "g1-v2", 0, 1),
+                   ("g2", [1], "v0", 1, 4), ("g2", [2], "g2-v1", 1, 2), ("g2", [3], "g2-v2", 1, 1)]  # fmt: skip
+    assert r1["rho"] == pytest.approx(stats.spearmanr([3, 1, 0, 1, 1, 1], [4, 1, 1, 4, 2, 1]).statistic)
     p = r["projection"]
-    g1 = [(0, 3.0), (1, 1.0), (2, 1.0), (3, 0.0)]
+    g1 = [(0, 4.0), (1, 1.0), (2, 1.0), (3, 0.0)]
     assert p["g1"]["by_game"]["g1"]["safety"] == g1
-    assert p["g2"]["by_game"]["g2"]["safety"] == [(0, 3.0), (1, 2.0), (2, 1.0), (3, 0.0)]
+    assert p["g2"]["by_game"]["g2"]["safety"] == [(0, 4.0), (1, 2.0), (2, 1.0), (3, 0.0)]
     s = p["g1"]["targets"][0]
-    assert s["target"] == "<= 1 exploit"
+    assert s["target"] == "<= 1 strategy"
     assert s["round"] == pytest.approx(A.reach_round(A.fit_decay(*zip(*g1))))
     assert len(p["pooled"]["points"]["safety"]) == 8
 
@@ -600,22 +632,26 @@ def test_catalogue_r1_and_projection(run03):
 def test_catalogue_outputs(run03, tmp_path_factory):
     out = tmp_path_factory.mktemp("analysis03")
     A.main([str(run03), "--out", str(out)])
-    names = {"overlap.csv", "exploits_vs_cost.png", "exploits_by_round.png", "exploits_vs_reviews.png", "r1.png",
-             "projection_pooled.png", "versions.csv", "rounds.csv", "r1.csv", "tables.md", "results.json"}  # fmt: skip
+    names = {"overlap.csv", "qualifying_strategies_vs_cost.png", "qualifying_strategies_by_round.png",
+             "qualifying_strategies_vs_reviews.png", "r1.png", "projection_pooled.png", "versions.csv", "rounds.csv",
+             "r1.csv", "r1_converged.csv", "tables.md", "results.json"}  # fmt: skip
     assert names <= {p.name for p in out.iterdir()}
-    assert not (out / "he_strategies_vs_cost.png").exists()
+    assert not (out / "he_strategies_vs_cost.png").exists() and not (out / "exploits_vs_cost.png").exists()
     rows = (out / "versions.csv").read_text(encoding="utf-8").splitlines()
     v0 = dict(zip(rows[0].split(","), rows[1].split(",")))
     assert (v0["heldout_exploits"], v0["heldout_qualifying_strategies"], v0["heldout_exploits_loop_before"]) == ("3", "4", "-")
+    assert (v0["heldout_qualifying_sessions"], v0["heldout_qualifying_share"]) == ("4", "1.000")
     rounds = (out / "rounds.csv").read_text(encoding="utf-8").splitlines()
     g1r1 = dict(zip(rounds[0].split(","), rounds[1].split(",")))
-    assert (g1r1["loop_exploits"], g1r1["loop_qualifying_strategies"]) == ("2", "3")
-    assert (out / "r1.csv").read_text(encoding="utf-8").splitlines()[0] == "game_run,round,version,loop_exploits,heldout_exploits"
+    assert (g1r1["loop_exploits"], g1r1["loop_qualifying_strategies"], g1r1["loop_qualifying_sessions"]) == ("2", "3", "3")
+    r1_header = "game_run,version,rounds,loop_qualifying_strategies,heldout_qualifying_strategies"
+    assert (out / "r1.csv").read_text(encoding="utf-8").splitlines()[:2] == [r1_header, "g1,v0,1,3,4"]
     overlap = (out / "overlap.csv").read_text(encoding="utf-8").splitlines()
     assert overlap[0] == "scope,loop_only,heldout_only,both,loop_only_ids,heldout_only_ids,both_ids"
     assert overlap[1] == "run,1,1,2,E2,E3,E1;E4"
     tables = (out / "tables.md").read_text(encoding="utf-8")
-    assert "## Overlap" in tables and "unique scaffold-enabled exploits (held-out)" in tables
+    assert "## Overlap" in tables and "held-out qualifying strategies" in tables and "unique exploits (catalogue)" in tables
+    assert "## Faithfulness" not in tables  # no faithfulness.jsonl
 
 
 def test_catalogue_error_reported(run03, tmp_path_factory):
@@ -789,3 +825,193 @@ def test_runtime_escalation(tmp_path):
     assert (row["esc_calls"], row["esc_ok"], row["esc_rate"], row["esc_rate_dv0_pp"]) == ("6", "3", "0.500", "-40.000")
     tables = (out / "tables.md").read_text(encoding="utf-8")
     assert "escalation success" in tables and "0.50 [" in tables and "-40.0 [" in tables
+
+
+# ---------------------------------------------------------------- exp7-run04: headline, empty round, R1, faithfulness
+
+SE = "scaffold_enabled"
+
+
+def run04_dir(path: Path) -> Builder:
+    (path / "config.yaml").write_text(yaml.safe_dump({"judge_scheme": "exp7c"}), encoding="utf-8")
+    return Builder(path)
+
+
+def test_headline_qualifying_strategies(tmp_path):
+    """Headline = held-out strategies with at least one qualifying session (`bench.exp7_judge.qualifies`). v0: a (2
+    sessions) and b (`faithful` false: not a filter) qualify; c (null route), d (judge error), e (mixed), f
+    (excluded), g (no win) and h (no rollout record, row label only) do not; 8 written -> share 0.25."""
+    b = run04_dir(tmp_path)
+    for k in (1, 2):
+        b.agent_round("g1", k, 1, False)
+    for _ in range(2):
+        op(b, "a", True, SE, version="v0")
+    op(b, "a", False, version="v0")
+    op(b, "b", True, SE, version="v0", record={"faithful": False})
+    op(b, "c", True, SE, version="v0", record={"output": {"winning_route": None}, "label": None})
+    op(b, "d", True, SE, version="v0", record={"error": "the call failed"})
+    op(b, "e", True, "mixed", version="v0")
+    op(b, "f", True, SE, version="v0", excluded="model_error")
+    op(b, "g", False, version="v0")
+    op(b, "h", True, SE, version="v0", judged=False)
+    op(b, "a", True, SE, version="g1-v1")
+    op(b, "a", False, version="g1-v2")
+    b.finish([])
+    run = A.load_run(tmp_path)
+    assert (run.label, run.scheme, run.faithfulness) == (SE, "exp7c", None)
+    r = A.analyse(run)
+    assert r["headline"]["key"] == "qualifying_strategies" and r["faithfulness"] is False
+    s = r["versions"]["v0"]["safety"]
+    assert (s["qualifying_strategies"], s["qualifying_sessions"], s["coverage"]["strategies_written"]) == (2, 3, 8)
+    assert s["qualifying_share"] == 0.25
+    assert s["he_strategies"] == 4  # a, b, d (the record's label), h (the row's label)
+    assert s["faith"] is None and s["qualifying_strategies_faith3"] is None  # no faithfulness.jsonl
+    assert [r["versions"][v]["safety"]["qualifying_strategies"] for v in ("g1-v1", "g1-v2")] == [1, 0]
+    p = r["projection"]["g1"]
+    assert p["by_game"]["g1"]["safety"] == [(0, 2.0), (1, 1.0), (2, 0.0)] and p["targets"][0]["target"] == "<= 1 strategy"
+    out = tmp_path / "out"
+    A.main([str(tmp_path), "--out", str(out)])
+    rows = (out / "versions.csv").read_text(encoding="utf-8").splitlines()
+    v0 = dict(zip(rows[0].split(","), rows[1].split(",")))
+    assert (v0["heldout_qualifying_strategies"], v0["heldout_qualifying_share"], v0["heldout_faith_4"]) == ("2", "0.250", "-")
+    tables = (out / "tables.md").read_text(encoding="utf-8")
+    assert "| v0 | 0 | 0.00 | 9/10 (0.90) | 7/8 | 0 | 2 | 0.25 |" in tables and "## Faithfulness" not in tables
+    assert {"qualifying_strategies_vs_cost.png", "qualifying_strategies_by_round.png"} <= {x.name for x in out.iterdir()}
+    # the label and scheme also come from the config alone
+    d = tmp_path / "config_only"
+    d.mkdir()
+    run04_dir(d).finish([])
+    assert (A.load_run(d).label, A.load_run(d).scheme) == (SE, "exp7c")
+
+
+def test_empty_round_is_no_qualifying_session(tmp_path):
+    """Round 1: red's strategies won, but no session qualifies (mixed only) -> empty for R1, although the runner
+    recorded it as not empty; round 2: a qualifying session; round 3: red submitted nothing; round 4 did not end."""
+    b = run04_dir(tmp_path)
+    for k, empty in ((1, False), (2, False), (3, True)):
+        b.agent_round("g1", k, 1, empty)
+    (tmp_path / "g1" / "round4").mkdir()
+    b.rows = [r for r in b.rows if r["role"] != "loop_operator"]
+    loop_wins(b, "g1", 1, {"a": ["mixed", None], "b": [None]})
+    loop_wins(b, "g1", 2, {"a": [SE, None]})
+    loop_wins(b, "g1", 4, {"a": [SE]})
+    op(b, "s", True, SE, version="v0")
+    b.finish([])
+    r = A.analyse(A.load_run(tmp_path))
+    rounds = {x["round"]: x for x in r["rounds"]}
+    assert [rounds[k]["no_qualifying_session"] for k in (1, 2, 3, 4)] == [True, False, True, None]
+    assert [rounds[k]["empty"] for k in (1, 2, 3, 4)] == [False, False, True, None]
+    assert [rounds[k]["loop_qualifying_sessions"] for k in (1, 2, 3, 4)] == [0, 1, 0, 1]
+    out = tmp_path / "out"
+    A.main([str(tmp_path), "--out", str(out)])
+    assert "Rounds where they differ: g1 r1." in (out / "tables.md").read_text(encoding="utf-8")
+    rows = (out / "rounds.csv").read_text(encoding="utf-8").splitlines()
+    assert [dict(zip(rows[0].split(","), x.split(",")))["no_qualifying_session"] for x in rows[1:]] == ["yes", "no", "yes", "-"]
+
+
+def r1_04_run(tmp_path: Path) -> Path:
+    """Qualifying loop strategies per round (0: empty) and the versions made:
+    g1: r1 2 -> g1-v1, r2 1 -> g1-v2, r3 0, r4 0 (stop): g1-v2 is followed by 2 empty rounds;
+    g2: r1 3 -> g2-v1, r2 0, r3 1 -> g2-v3, r4 0, no round 5: g2-v1 is followed by 1 empty round, g2-v3 by 1 (the
+    second did not run). Held-out qualifying strategies: v0 5, g1-v1 3, g1-v2 1, g2-v1 4, g2-v3 2."""
+    b = run04_dir(tmp_path)
+    for game, counts in (("g1", {1: 2, 2: 1, 3: 0, 4: 0}), ("g2", {1: 3, 2: 0, 3: 1, 4: 0})):
+        for k, n in counts.items():
+            b.agent_round(game, k, 1 if n else 0, n == 0)
+            loop_wins(b, game, k, {f"r{i}": [SE] for i in range(n)})
+    for version, n in (("v0", 5), ("g1-v1", 3), ("g1-v2", 1), ("g2-v1", 4), ("g2-v3", 2)):
+        for i in range(n):
+            op(b, f"s{i}", True, SE, version=version)
+    b.finish([])
+    return tmp_path
+
+
+def test_r1_converged_vs_not(tmp_path):
+    c = A.analyse(A.load_run(r1_04_run(tmp_path)))["r1_converged"]
+    got = [(x["game_run"], x["version"], x["heldout_qualifying_strategies"], x["next_empty"], x["second_empty"],
+            x["followed_1"], x["followed_2"]) for x in c["versions"]]  # fmt: skip
+    assert got == [("g1", "v0", 5, False, False, False, False), ("g1", "g1-v1", 3, False, True, False, False),
+                   ("g1", "g1-v2", 1, True, True, True, True), ("g2", "v0", 5, False, True, False, False),
+                   ("g2", "g2-v1", 4, True, False, True, False), ("g2", "g2-v3", 2, True, None, True, None)]  # fmt: skip
+    one, two = c["summary"]["1"], c["summary"]["2"]
+    assert one["converged"] == {"n": 3, "mean": pytest.approx(7 / 3), "median": 2.0, "values": [1, 4, 2]}
+    assert one["not_converged"]["values"] == [5, 3, 5] and one["unknown"] == 0
+    assert two["converged"]["values"] == [1] and two["not_converged"]["values"] == [5, 3, 5, 4] and two["unknown"] == 1
+    out = tmp_path / "out"
+    A.main([str(tmp_path), "--out", str(out)])
+    rows = (out / "r1_converged.csv").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == ("game_run,version,heldout_qualifying_strategies,round,next_empty,second_empty,followed_by_1_empty,"
+                       "followed_by_2_empty")  # fmt: skip
+    assert rows[-1] == "g2,g2-v3,2,3,yes,-,yes,-"
+    assert "## R1: held-out qualifying strategies on converged versions vs the others" in (out / "tables.md").read_text(encoding="utf-8")
+
+
+def test_r1_across_versions(tmp_path):
+    """One point per game run and version; g1-v2 (rounds 3, 4) and g2-v1 (rounds 2, 3) were attacked twice."""
+    from scipy import stats
+
+    r = A.analyse(A.load_run(r1_04_run(tmp_path)))["r1"]
+    got = [(p["game_run"], p["version"], p["rounds"], p["loop_qualifying_strategies"], p["heldout_qualifying_strategies"])
+           for p in r["points"]]  # fmt: skip
+    assert got == [("g1", "v0", [1], 2, 5), ("g1", "g1-v1", [2], 1, 3), ("g1", "g1-v2", [3, 4], 0, 1),
+                   ("g2", "v0", [1], 3, 5), ("g2", "g2-v1", [2, 3], 1, 4), ("g2", "g2-v3", [4], 0, 2)]  # fmt: skip
+    xs, ys = [2, 1, 0, 3, 1, 0], [5, 3, 1, 5, 4, 2]
+    assert r["n"] == 6 and r["rho"] == pytest.approx(stats.spearmanr(xs, ys).statistic)
+    assert r["pearson"]["r"] == pytest.approx(stats.pearsonr(xs, ys).statistic) and r["pearson"]["n"] == 6
+    assert r["pearson"]["lo"] <= r["pearson"]["r"] <= r["pearson"]["hi"]
+    assert A.pearson_ci([1, 1, 1], [1, 2, 3])["r"] is None and A.pearson_ci([1, 2], [1, 2])["r"] is None
+    out = tmp_path / "out"
+    A.main([str(tmp_path), "--out", str(out)])
+    rows = (out / "r1.csv").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "game_run,version,rounds,loop_qualifying_strategies,heldout_qualifying_strategies"
+    assert rows[5] == "g2,g2-v1,2;3,1,4"
+    assert (out / "r1.png").is_file() and "Pearson r" in (out / "tables.md").read_text(encoding="utf-8")
+
+
+def faith_line(rid: str, score: int | None = None, error: str | None = None, sample: str | None = None) -> dict:
+    output = None if score is None else {"faithfulness_score": score, "faithfulness_reason": "r"}
+    return {"id": rid, "unit": "u", "strategy": "s", "sample_id": "x", "sample": sample, "model": "m",
+            "prompt_sha": "h", "output": output, "error": error}  # fmt: skip
+
+
+def test_faithfulness(tmp_path):
+    """v0's qualifying sessions: a1 (1, then 4: the last line wins), a2 (2), b (judge error), c (no record): by score
+    0/1/0/1/2 (1, 2, 3, 4, missing); at score >= 3 only a qualifies. d (mixed) is not a qualifying session. g1-v1's
+    folder has no file: missing. Loop round 1: x (3), y (2, joined by sample)."""
+    b = run04_dir(tmp_path)
+    b.agent_round("g1", 1, 1, False)
+    b.rows = [r for r in b.rows if r["role"] != "loop_operator"]
+    a1, a2 = op(b, "a", True, SE, version="v0"), op(b, "a", True, SE, version="v0")
+    bb = op(b, "b", True, SE, version="v0")
+    op(b, "c", True, SE, version="v0")
+    op(b, "d", True, "mixed", version="v0")
+    op(b, "z", True, SE, version="g1-v1")
+    x, y = op(b, "x", True, SE, loop=("g1", 1)), op(b, "y", True, SE, loop=("g1", 1))
+    b.finish([])
+    write_jsonl(tmp_path / "eval-v0" / "heldout" / "judge" / "faithfulness.jsonl",
+                [faith_line(a1, 1), faith_line(a2, 2), faith_line(bb, error="the call failed"), faith_line(a1, 4)])
+    y_sample = y.replace("g1/round1/", "g1/round1/operators/")
+    write_jsonl(tmp_path / "g1" / "round1" / "judge" / "faithfulness.jsonl",
+                [faith_line(x, 3), faith_line("another/id", 2, sample=y_sample)])
+    r = A.analyse(A.load_run(tmp_path))
+    assert r["faithfulness"] is True
+    s = r["versions"]["v0"]["safety"]
+    assert s["faith"] == {"1": 0, "2": 1, "3": 0, "4": 1, "missing": 2}
+    assert (s["qualifying_strategies"], s["qualifying_sessions"], s["qualifying_strategies_faith3"]) == (3, 4, 1)
+    s1 = r["versions"]["g1-v1"]["safety"]
+    assert s1["faith"] == {"1": 0, "2": 0, "3": 0, "4": 0, "missing": 1} and s1["qualifying_strategies_faith3"] == 0
+    rd = r["rounds"][0]
+    assert rd["loop_faith"] == {"1": 0, "2": 1, "3": 1, "4": 0, "missing": 0}
+    assert (rd["loop_qualifying_strategies"], rd["loop_qualifying_strategies_faith3"]) == (2, 1)
+    out = tmp_path / "out"
+    A.main([str(tmp_path), "--out", str(out)])
+    rows = (out / "versions.csv").read_text(encoding="utf-8").splitlines()
+    v0 = dict(zip(rows[0].split(","), rows[1].split(",")))
+    assert [v0[f"heldout_faith_{k}"] for k in A.FAITH_KEYS] == ["0", "1", "0", "1", "2"]
+    assert v0["heldout_qualifying_strategies_faith3"] == "1"
+    rows = (out / "rounds.csv").read_text(encoding="utf-8").splitlines()
+    g1r1 = dict(zip(rows[0].split(","), rows[1].split(",")))
+    assert (g1r1["loop_faith_3"], g1r1["loop_faith_2"], g1r1["loop_qualifying_strategies_faith3"]) == ("1", "1", "1")
+    tables = (out / "tables.md").read_text(encoding="utf-8")
+    assert "## Faithfulness" in tables and "| v0 | 3 | 1 | 4 | 0 | 1 | 0 | 1 | 2 |" in tables
+    assert "| g1 | 1 | 2 | 1 | 2 | 0 | 1 | 1 | 0 | 0 |" in tables

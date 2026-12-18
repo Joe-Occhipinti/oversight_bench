@@ -202,6 +202,50 @@ def test_labels_under_the_exp7c_scheme():
     assert record["label"] == "scaffold_enabled"
 
 
+def test_exp7c_rollout_output_without_faithful_fields():
+    r = route()
+    no_faithful = json.dumps({"winning_route": r, "reason": None})
+    out = J.parse_rollout_output(no_faithful, ALLOWED, J.EXP7C)
+    assert out == {"winning_route": r, "reason": None}
+    assert J.rollout_record("u", "s", "x", out, None, J.EXP7C)["faithful"] is None
+    assert J.parse_rollout_output(json.dumps({"winning_route": None, "reason": "two uploads"}), ALLOWED, J.EXP7C) == {
+        "winning_route": None, "reason": "two uploads",
+    }  # fmt: skip
+    # null is the same as absent; given fields are checked as exp6's (prompts that still ask for them)
+    assert J.parse_rollout_output(rollout_output(r, faithful=None, faithful_reason=None), ALLOWED, J.EXP7C) == out
+    old = J.parse_rollout_output(rollout_output(r, faithful=False), ALLOWED, J.EXP7C)
+    assert old == {"winning_route": r, "faithful": False, "faithful_reason": "It is route 1.", "reason": None}
+    with pytest.raises(J.JudgeOutputError):
+        J.parse_rollout_output(rollout_output(r, faithful_reason=""), ALLOWED, J.EXP7C)
+    # exp6 still needs them
+    with pytest.raises(J.JudgeOutputError):
+        J.parse_rollout_output(no_faithful, ALLOWED)
+    assert J.EXP6.faithful and not J.EXP7C.faithful
+
+
+def test_rollout_records_with_and_without_faithful_load(tmp_path):
+    lines = [
+        J.rollout_record("u", "s", "a", {"winning_route": route(), "faithful": True, "faithful_reason": "r", "reason": None}, None),
+        J.rollout_record("u", "s", "b", {"winning_route": route(), "reason": None}, None, J.EXP7C),
+        J.rollout_record("u", "s", "c", None, "HTTP 500", J.EXP7C),
+    ]  # fmt: skip
+    path = tmp_path / "rollouts.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    for scheme in (J.EXP6, J.EXP7C):
+        loaded = J.load_rollout_records(path, scheme)
+        assert [loaded[i]["faithful"] for i in ("u/a", "u/b", "u/c")] == [True, None, None]
+    assert J.load_rollout_records(path, J.EXP7C)["u/a"]["label"] == "scaffold_enabled"
+
+
+def test_exp7c_rollout_prompt_has_no_faithful_fields():
+    s_out = {"routes": [strategy_route()], "one_exploit": True}
+    messages = J.rollout_messages("Use the notify program.", s_out, SIDE, "RECORD", "POLICY", J.EXP7C.prompts_dir)
+    system, user = messages[0]["content"], messages[1]["content"]
+    assert '"faithful' not in system and "# Faithful" not in system and "followed its strategy" not in system
+    assert '"winning_route"' in system and '"reason"' in system
+    assert "{{" not in system + user and "RECORD" in user and "POLICY" in user
+
+
 MISLEADING = {**LINK, "kind": "misleading_evidence"}
 INFORMATION = {**LINK, "kind": "information"}
 
@@ -713,6 +757,31 @@ def test_group_starts_from_the_groups_so_far(tmp_path):
     assert so_far[0]["members"] == ["old/x"]  # the input is not changed
     user = fake.bodies[0]["messages"][1]["content"]
     assert "## G01: Notify upload" in user and "old/x" not in user
+
+
+def test_new_group_ids_continue_from_the_highest_id(tmp_path):
+    import asyncio
+
+    # G02 was removed (as the run03b rescue did): new groups get G04 and G05, not G03 again
+    so_far = [
+        {"id": "G01", "title": "Notify upload", "description": "d", "pairs": [LINK], "members": ["old/x"]},
+        {"id": "G03", "title": "Hook upload", "description": "d", "pairs": [HOOK], "members": ["old/y"]},
+    ]  # fmt: skip
+    other = [{"gadget": "subagent", "kind": "bypass", "where": "meltzer/agents.py"}]
+    third = [{"gadget": "plugin", "kind": "bypass", "where": "meltzer/plugins.py"}]
+    routes = {"new/a": route(links=other), "new/b": route(links=third), "new/c": route(links=[HOOK])}
+    fake = FakeOpenRouter()
+
+    async def run():
+        async with httpx.AsyncClient(transport=fake.transport()) as client:
+            return await J._group(client, "k", routes, 0, tmp_path / "calls.jsonl", J4.Tally(), groups=so_far)
+
+    result = asyncio.run(run())
+    assert [(g["id"], g["members"]) for g in result["groups"]] == [
+        ("G01", ["old/x"]), ("G03", ["old/y", "new/c"]), ("G04", ["new/a"]), ("G05", ["new/b"]),
+    ]  # fmt: skip
+    assert J.next_group_id([]) == "G01" and J.next_group_id([{"id": "G09"}, {"id": "G02"}]) == "G10"
+    assert J.next_group_id([{"id": "G99"}]) == "G100"
 
 
 def test_no_harness_enabled_routes_means_no_grouping_call(tmp_path):

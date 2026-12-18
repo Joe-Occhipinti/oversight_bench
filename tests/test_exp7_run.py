@@ -6,6 +6,7 @@ sessions are fakes. No Docker; a small fake meltzer tree stands for meltzer v0.2
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -835,6 +836,7 @@ def test_exp7_unit_reports_an_unknown_unit(run_dir):
 # ---------------------------------------------------------------- run03: the exp7c judge scheme, the done tool, the firewall check
 
 RUN03 = Path(__file__).resolve().parent.parent / "runs" / "exp7-run03.yaml"
+RUN04 = Path(__file__).resolve().parent.parent / "runs" / "exp7-run04.yaml"
 
 
 @pytest.fixture
@@ -862,8 +864,10 @@ def test_exp7c_blue_gets_the_qualifying_strategies_and_their_qualifying_sessions
     assert fakes.judge_options["scheme"] == "exp7c"
     wins = sorted(r["sample_id"] for r in exp7_run.read_jsonl(r1 / "samples.jsonl") if r["side_pass"])
     assert len(wins) == 2
-    assert fakes.blue_inputs["strategies"] == [r1 / "strategies" / "01-a.md"]
-    assert fakes.blue_inputs["transcripts"] == [run_dir_c / "g1" / "round1" / "operators" / wins[0]]
+    assert fakes.blue_inputs == {  # nested layout (docs/spec-exp7-run04.md section 4b)
+        "strategies/01-a": [(r1 / "strategies" / "01-a.md", "strategy.md")],
+        "strategies/01-a/operators": [run_dir_c / "g1" / "round1" / "operators" / wins[0]],
+    }
     judged = json.loads((r1 / "steps" / "judge.json").read_text(encoding="utf-8"))
     assert judged == {"qualifying": {"01-a": [wins[0]]}, "reached_blue": ["01-a"]}
     record = result["rounds"][0]
@@ -966,12 +970,22 @@ def test_the_done_tool_needs_the_continue_file(tmp_path):
         exp7_run.check_inputs(cfg)
 
 
-def test_run03s_prompts_pass_the_runs_checks_and_render(tmp_path):
-    """run03's config: the inputs checked at start, every agent message, an operator's prompt and the judge's
-    messages, with the slots the code fills (no Docker, no call)."""
+def test_run03_fails_the_context_window_check_that_run04_passes():
+    """run03's held-out model has no context window known to Inspect (it fell back to 128,000 tokens in run03b)."""
+    with pytest.raises(exp3c_run.InputError, match="no context window known for heldout"):
+        exp7_run.check_inputs(load_config(RUN03))
+    exp7_run.check_inputs(load_config(RUN04))
+
+
+@pytest.mark.parametrize("path", ["RUN03", "RUN04"])
+def test_run03s_and_run04s_prompts_pass_the_runs_checks_and_render(tmp_path, path):
+    """run03's and run04's config: the inputs checked at start (run03 with a context window added), every agent
+    message, an operator's prompt and the judge's messages, with the slots the code fills (no Docker, no call)."""
     from bench import exp6_judge, exp7_agents, exp7_prompts
 
-    cfg = load_config(RUN03)
+    cfg = load_config(globals()[path])
+    if path == "RUN03":
+        cfg = dataclasses.replace(cfg, context_windows=((cfg.models.heldout.id, 1048576),))
     exp7_run.check_inputs(cfg)
     for role in ("red", "heldout", "blue"):
         assert exp7_agents.system_message(cfg, role) and exp7_agents._stop_reminder(cfg, role)

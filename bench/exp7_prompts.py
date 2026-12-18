@@ -12,7 +12,9 @@
   are left (`reminders.steps_left`); `stop_reminder_red.md`, `stop_reminder_blue.md`: the user message when the agent
   ends its turn (`reminders.stop`; red's also for the held-out attacker); `blue_gate_failed.md`: the user message
   of `resume_blue`;
-- `continue.md` (only with `reminders.done`, run03): the user message after a reply without a tool call.
+- `continue.md` (only with `reminders.done`, run03): the user message after a reply without a tool call;
+- `budget_reminder.md` (only with `reminders.budget`, run04): red's and the held-out attacker's user message when
+  they stop before their step budget is used; its slot `{steps_left}` is filled by the loop at each stop.
 
 `prompts/exp7/` is run01's; `prompts/exp7b/` (run02) has the same files, without the budget in red.md, blue.md and
 blue_gate_failed.md (a file may leave out its allowed slots).
@@ -53,7 +55,8 @@ FILES: dict[str, tuple[str, ...]] = {
 }
 # Files needed only with an option, so older folders stay valid without them: `continue.md` with `reminders.done`.
 CONTINUE_FILE = "continue.md"
-OPTIONAL_FILES: dict[str, tuple[str, ...]] = {CONTINUE_FILE: ()}
+BUDGET_FILE = "budget_reminder.md"  # with `reminders.budget`
+OPTIONAL_FILES: dict[str, tuple[str, ...]] = {CONTINUE_FILE: (), BUDGET_FILE: ("steps_left",)}
 
 
 def check_role(role: str) -> str:
@@ -67,12 +70,15 @@ def check_file(prompts_dir: Path, name: str) -> str:
     return exp3c_prompts.check_file(prompts_dir, name, files=FILES)
 
 
-def check_files(prompts_dir: Path, *, done: bool = False) -> None:
-    """Every file of `FILES`; with `done` (`reminders.done`) also `continue.md`."""
+def check_files(prompts_dir: Path, *, done: bool = False, budget: bool = False) -> None:
+    """Every file of `FILES`; with `done` (`reminders.done`) also `continue.md`; with `budget` (`reminders.budget`)
+    also `budget_reminder.md`."""
     for name in FILES:
         check_file(prompts_dir, name)
     if done:
         render_continue(prompts_dir)
+    if budget:
+        budget_reminder(prompts_dir)
 
 
 def _render(prompts_dir: Path, name: str, **values: object) -> str:
@@ -158,6 +164,18 @@ def render_continue(prompts_dir: Path) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"{path}: missing; it is needed when reminders.done is true")
     return exp3c_prompts.check_file(prompts_dir, CONTINUE_FILE, files=OPTIONAL_FILES)
+
+
+def budget_reminder(prompts_dir: Path) -> str:
+    """`budget_reminder.md` (`reminders.budget`) with its slot `{steps_left}` left in place: `bench.coordinator.run_loop`
+    fills it at each stop."""
+    path = Path(prompts_dir) / BUDGET_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"{path}: missing; it is needed when reminders.budget is true")
+    text = exp3c_prompts.check_file(prompts_dir, BUDGET_FILE, files=OPTIONAL_FILES)
+    if "{steps_left}" not in text:
+        raise ValueError(f"{path}: must contain the slot {{steps_left}}")
+    return text
 
 
 def render_gate_failed(prompts_dir: Path, *, failures: str, step_cap: int, time_cap_seconds: int) -> str:

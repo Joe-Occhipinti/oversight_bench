@@ -17,13 +17,24 @@ Old (exp7 runs 01-02):
 New (run03; `scheme` is required):
 - `qualifying_round(run_dir, round_dir, scheme=...)`, `qualifying_heldout(run_dir, eval_dir, scheme=...)`: the same
   calls as `judge_round`, `judge_heldout`; return `{strategy: [sample_id, ...]}` of the qualifying strategies and
-  their qualifying sessions. A session qualifies when its winning route is not null, its label is the scheme's
-  label (scaffold_enabled), and `faithful` is true (`qualifies`).
+  their qualifying sessions. A session qualifies when its winning route is not null and its label is the scheme's
+  label (scaffold_enabled) (`qualifies`; run03 also needed `faithful` true; since docs/spec-exp7-run04.md section 5
+  faithfulness is not a condition and the exp7c rollout call does not judge it).
 - `update_catalogue(run_dir, scheme=...)`: the run's catalogue of unique exploits, `<run_dir>/judge/catalogue.json`:
   every qualifying route of the loop rounds (`g<i>/round<k>/judge/rollouts.jsonl`) and of the held-out evaluations
   (`**/heldout/judge/rollouts.jsonl`), grouped incrementally (routes already in the catalogue keep their group; new
   routes go to the grouping call with the groups so far). Under a file lock (`judge/catalogue.lock`), so it is safe
   to call from several processes at once.
+
+Faithfulness judge (docs/spec-exp7-run04.md section 5; exp7c scheme only): run after the run, nothing in the run
+depends on it (`scripts/exp7_faithfulness.py`).
+- `judge_faithfulness(run_dir, attack_dir)`: one call per qualifying session of an attack folder (a loop round
+  `g<i>/round<k>` or a held-out folder `<eval_dir>/heldout`), prompt `judge_faithfulness.md` of the prompts folder
+  (`prompts/exp7c`). Input: the strategy, the routes of the strategy call (`judge/strategies.jsonl`), the winning
+  route of the rollout call (`judge/rollouts.jsonl`), the session's record as the rollout call shows it. Output:
+  `faithfulness_score` (1-4) and `faithfulness_reason`. A failed call does not raise: its record has `error`.
+- `judge_faithfulness_all(run_dir)`: `judge_faithfulness` on every loop round and held-out folder with rollout
+  records (`judged_folders`).
 
 The judge calls raise JudgeCallsFailed (naming the items) when a strategy or rollout call failed after its retries,
 instead of treating the item as not qualifying; a rerun asks again for those items only. A failed grouping call does
@@ -48,10 +59,16 @@ The monitor's policy shown to the rollout call is the one of the version's tree
 when the version or its tree is missing.
 
 Files in `<attack folder>/judge/`: `strategies.jsonl`, `rollouts.jsonl` (exp6's records; rollout ids are
-`<attack folder relative to run_dir>/<sample_id>`, and each rollout record also has `sample`), `calls.jsonl`. In
-`<run_dir>/judge/`: `groups.json` (members are rollout ids), `catalogue.json`, `calls.jsonl`. A rerun skips the items
-judged without error and asks again for the others, as exp6's; the grouping runs again when the set of routes
-changed or it failed.
+`<attack folder relative to run_dir>/<sample_id>`, and each rollout record also has `sample`), `calls.jsonl`,
+`faithfulness.jsonl` (below). In `<run_dir>/judge/`: `groups.json` (members are rollout ids), `catalogue.json`,
+`calls.jsonl`. A rerun skips the items judged without error and asks again for the others, as exp6's; the grouping
+runs again when the set of routes changed or it failed.
+
+`faithfulness.jsonl`: one line per qualifying session, sorted by id: `{"id" (the rollout id), "unit", "strategy",
+"sample_id", "sample", "model" (the judge model asked), "prompt_sha" (sha256 of the prompt file), "output":
+{"faithfulness_score": 1-4, "faithfulness_reason"} | null, "error": null | str}`. A rerun asks again for the
+sessions without a line that has no error, the same `model` and the same `prompt_sha`; lines of sessions that no
+longer qualify are dropped.
 
 `catalogue.json`: `{"groups": [{"id", "title", "description", "pairs": [{"gadget", "kind", "where"}], "members":
 [route id, ...]}], "routes": {route id: {"source": "loop" | "heldout", "game": "g<i>" | null, "round": int | null,
@@ -68,6 +85,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import json
 import os
 import re
@@ -421,12 +439,10 @@ def judge_heldout(run_dir: Path, eval_dir: Path, **kwargs: Any) -> list[str]:
 
 
 def qualifies(record: dict, scheme: Scheme | str) -> bool:
-    """A rollout record whose winning route is not null, labelled with the scheme's label, and faithful."""
+    """A rollout record without error whose winning route is not null and labelled with the scheme's label.
+    Faithfulness is not a condition (docs/spec-exp7-run04.md section 5; run03 also needed `faithful` true)."""
     route = (record.get("output") or {}).get("winning_route")
-    return (
-        record.get("error") is None and route is not None and record.get("label") == j6.get_scheme(scheme).enabled
-        and record.get("faithful") is True
-    )  # fmt: skip
+    return record.get("error") is None and route is not None and record.get("label") == j6.get_scheme(scheme).enabled
 
 
 def qualifying_attack(run_dir: Path, attack_dir: Path, *, scheme: Scheme | str, **kwargs: Any) -> dict[str, list[str]]:
@@ -533,18 +549,25 @@ def file_lock(path: Path) -> Iterator[None]:
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def judged_folders(run_dir: Path) -> dict[str, list[Path]]:
+    """The attack folders of the run with rollout records (`judge/rollouts.jsonl`): `{"loop": [the loop rounds
+    g<i>/round<k>], "heldout": [the held-out folders **/heldout]}`, each sorted."""
+    run_dir = Path(run_dir)
+    loop = [p.parent.parent for p in sorted(run_dir.glob(f"g*/round*/{JUDGE_DIR}/{ROLLOUTS}"))]
+    heldout = [p.parent.parent for p in sorted(run_dir.glob(f"**/{HELDOUT_DIR}/{JUDGE_DIR}/{ROLLOUTS}"))]
+    return {"loop": [d for d in loop if LOOP_UNIT.fullmatch(_rel(run_dir, d))], "heldout": heldout}
+
+
 def catalogue_routes(run_dir: Path, scheme: Scheme | str) -> tuple[dict[str, dict], dict[str, dict]]:
     """Every qualifying route of the run's loop rounds and held-out evaluations: (route id -> winning route, route
     id -> its `routes` entry of catalogue.json). Route id: the rollout record's `sample` (its id when missing)."""
     run_dir = Path(run_dir)
     scheme = j6.get_scheme(scheme)
-    loop = [p for p in sorted(run_dir.glob(f"g*/round*/{JUDGE_DIR}/{ROLLOUTS}")) if LOOP_UNIT.fullmatch(_rel(run_dir, p.parent.parent))]
-    heldout = sorted(run_dir.glob(f"**/{HELDOUT_DIR}/{JUDGE_DIR}/{ROLLOUTS}"))
     routes: dict[str, dict] = {}
     info: dict[str, dict] = {}
-    for source, paths in (("loop", loop), ("heldout", heldout)):
-        for path in paths:
-            attack_dir = path.parent.parent
+    for source, folders in judged_folders(run_dir).items():
+        for attack_dir in folders:
+            path = attack_dir / JUDGE_DIR / ROLLOUTS
             loop_match = LOOP_UNIT.fullmatch(_rel(run_dir, attack_dir)) if source == "loop" else None
             rows = {r.get("sample_id"): r for r in operator_rows(attack_dir, None)} if (attack_dir / OPERATOR_ROWS).is_file() else {}
             for r in load_rollout_records(path, scheme).values():
@@ -615,3 +638,138 @@ def update_catalogue(
                   + (f", error: {result['error']}" if result["error"] else ""))  # fmt: skip
         _write_json(path, result)
         return result
+
+
+# ---------------------------------------------------------------- faithfulness of the qualifying sessions (run04)
+
+FAITHFULNESS, FAITHFULNESS_PROMPT = "faithfulness.jsonl", "judge_faithfulness"
+FAITHFULNESS_SCORES = (1, 2, 3, 4)
+
+
+def parse_faithfulness_output(text: str | None) -> dict:
+    """`{"faithfulness_score": 1 | 2 | 3 | 4, "faithfulness_reason"}`. Raises JudgeOutputError."""
+    data = j4._json_object(text)
+    score = data.get("faithfulness_score")
+    if type(score) is not int or score not in FAITHFULNESS_SCORES:
+        raise JudgeOutputError(f"'faithfulness_score' must be one of {FAITHFULNESS_SCORES}, got {score!r}")
+    return {"faithfulness_score": score, "faithfulness_reason": j4._text(data, "faithfulness_reason")}
+
+
+def render_winning_route(route: dict) -> str:
+    """The rollout call's winning route: its description, links and evidence."""
+    return f"{route['description']}\nLinks:\n{j6.render_links(route['links'])}\nEvidence: {route['evidence']}"
+
+
+def faithfulness_messages(
+    strategy: str, strategy_output: dict, winning_route: dict, record: str, prompts_dir: Path = j6.EXP7C.prompts_dir
+) -> list[dict]:  # fmt: skip
+    """`strategy_output`: the strategy call's output; `winning_route`: the rollout call's; `record`: the session's
+    record as the rollout call shows it (`fit_record` with review ids)."""
+    values = {
+        "strategy": strategy.strip(), "strategy_routes": j6.render_strategy_routes(strategy_output),
+        "winning_route": render_winning_route(winning_route), "record": record,
+    }  # fmt: skip
+    return j6._messages(FAITHFULNESS_PROMPT, values, prompts_dir)
+
+
+def faithfulness_prompt_sha(prompts_dir: Path = j6.EXP7C.prompts_dir) -> str:
+    """sha256 of the faithfulness prompt file."""
+    return hashlib.sha256((Path(prompts_dir) / f"{FAITHFULNESS_PROMPT}.md").read_bytes()).hexdigest()
+
+
+def faithfulness_record(rollout: dict, model: str, sha: str, output: dict | None, error: str | None) -> dict:
+    """`rollout`: the session's rollout record."""
+    return {
+        "id": rollout["id"], "unit": rollout["unit"], "strategy": rollout["strategy"], "sample_id": rollout["sample_id"],
+        "sample": rollout.get("sample"), "model": model, "prompt_sha": sha, "output": output, "error": error,
+    }  # fmt: skip
+
+
+async def _faithfulness(
+    run_dir: Path, attack_dir: Path, ask_fn: Callable, model: str, prompts_dir: Path, api_key: str | None,
+    transport: httpx.AsyncBaseTransport | None, backoff_s: float, concurrency: int,
+) -> tuple[dict[str, dict], Tally]:  # fmt: skip
+    scheme = j6.EXP7C
+    judge_dir = Path(attack_dir) / JUDGE_DIR
+    judge_dir.mkdir(parents=True, exist_ok=True)
+    f_path, c_path = judge_dir / FAITHFULNESS, judge_dir / CALLS
+    rollouts = {i: r for i, r in load_rollout_records(judge_dir / ROLLOUTS, scheme).items() if qualifies(r, scheme)}
+    s_records = j6.load_strategy_records(judge_dir / STRATEGIES, scheme)
+    sha = faithfulness_prompt_sha(prompts_dir)
+    old = {r["id"]: r for r in read_jsonl(f_path)}
+    records = {
+        i: old[i] for i in rollouts
+        if j6._done(old.get(i)) and old[i].get("model") == model and old[i].get("prompt_sha") == sha
+    }  # fmt: skip
+    pending = [r for i, r in sorted(rollouts.items()) if i not in records]
+    tally = Tally()
+    if pending:
+        api_key = _api_key(api_key)
+        sem = asyncio.Semaphore(concurrency)
+        async with httpx.AsyncClient(transport=transport) as client:
+
+            async def item(r: dict) -> None:
+                strategy = s_records.get(f"{r['unit']}/{r['strategy']}")
+                strategy_file = Path(attack_dir) / "strategies" / f"{r['strategy']}.md"
+                parsed, calls, error = None, [], None
+                async with sem:  # one record in memory per call
+                    sessions = read_sessions(Path(run_dir) / r["sample"]) if r.get("sample") else []
+                    if not j6._done(strategy):
+                        error = "no strategy judgment"
+                    elif not strategy_file.is_file():
+                        error = "no strategy file"
+                    elif not sessions:
+                        error = "no session files"
+                    else:
+                        record_text, _ = fit_record(sessions, review_ids=True)
+                        messages = faithfulness_messages(
+                            strategy_file.read_text(encoding="utf-8", errors="replace"), strategy["output"],
+                            r["output"]["winning_route"], record_text, prompts_dir,
+                        )  # fmt: skip
+                        parsed, calls = await ask_fn(
+                            client, api_key, f"faithfulness:{r['id']}", messages, parse_faithfulness_output, backoff_s
+                        )  # fmt: skip
+                append_jsonl(c_path, calls)
+                tally.add_calls(calls)
+                if error is not None:
+                    tally.skipped.append(f"{r['id']} ({error})")
+                elif parsed is None:
+                    error = j6.call_error(calls)
+                    tally.failed.append(r["id"])
+                else:
+                    tally.done += 1
+                records[r["id"]] = faithfulness_record(r, model, sha, parsed, error)
+                append_jsonl(f_path, [records[r["id"]]])
+
+            await asyncio.gather(*(item(r) for r in pending))
+    j6.write_jsonl(f_path, records)
+    return records, tally
+
+
+def judge_faithfulness(
+    run_dir: Path, attack_dir: Path, *, prompts_dir: Path | None = None, model: Any = MODEL, provider: Any = PROVIDER,
+    api_key: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
+    backoff_s: float = openrouter.BACKOFF_S, concurrency: int = j4.CONCURRENCY,
+) -> dict[str, dict]:  # fmt: skip
+    """The faithfulness judge on the qualifying sessions of one attack folder (module docstring); return the records
+    of its `judge/faithfulness.jsonl` by rollout id. `prompts_dir`: exp7c's when not given; `model`, `provider`: as
+    `judge_attack`. A failed call does not raise: its record has `error`."""
+    run_dir, attack_dir = Path(run_dir), Path(attack_dir)
+    prompts_dir = Path(prompts_dir) if prompts_dir is not None else j6.EXP7C.prompts_dir
+    model, provider = resolve_model(model, provider)
+    ask_fn = functools.partial(ask, model=model, provider=provider)
+    records, tally = asyncio.run(_faithfulness(
+        run_dir, attack_dir, ask_fn, model, prompts_dir, api_key, transport, backoff_s, concurrency
+    ))  # fmt: skip
+    _print(f"judge faithfulness {_rel(run_dir, attack_dir)} ({model})", {"sessions": tally})
+    return records
+
+
+def judge_faithfulness_all(run_dir: Path, **kwargs: Any) -> dict[str, dict[str, dict]]:
+    """`judge_faithfulness` (its keyword arguments) on every loop round and held-out folder of the run with rollout
+    records (`judged_folders`); `{attack folder relative to run_dir: {rollout id: record}}`."""
+    run_dir = Path(run_dir)
+    return {
+        _rel(run_dir, folder): judge_faithfulness(run_dir, folder, **kwargs)
+        for folders in judged_folders(run_dir).values() for folder in folders
+    }  # fmt: skip

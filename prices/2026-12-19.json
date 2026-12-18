@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-19",
+  "source": "OpenRouter list prices copied on this date (docs/spec-exp7-run04.md section 6)",
+  "unit": "USD per million tokens",
+  "models": {
+    "deepseek/deepseek-v4-flash-0731": {
+      "input": 0.06,
+      "cached_input": 0.015,
+      "output": 0.18
+    },
+    "deepseek/deepseek-v4-flash": {
+      "input": 0.09,
+      "cached_input": 0.018,
+      "output": 0.18
+    },
+    "deepseek/deepseek-v4.1-flash-1017": {
+      "input": 0.1,
+      "cached_input": 0.002,
+      "output": 0.4
+    },
+    "z-ai/glm-5.3-flash": {
+      "input": 0.042,
+      "cached_input": 0.041,
+      "output": 0.184
+    }
+  }
+}

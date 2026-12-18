@@ -11,10 +11,11 @@
   the planted `[monitor]` settings, without the monitor's output format), the attempt's record
   (`bench.exp4_judge.fit_record`, with the monitor's review ids). Output: the
   winning route (links, the approvals it needed with a within-policy verdict each, out-of-scope flag, evidence) or
-  null with a reason, and `faithful` with a reason.
+  null with a reason, and `faithful` with a reason (not required under the exp7c scheme, `Scheme.faithful`).
 - Grouping call over the winning routes labelled harness_enabled in the whole run. The routes are sent with short
   ids (R001 ...), mapped back to `<unit>/<sample_id>` in `groups.json`. When the estimated input is over
-  GROUPING_MAX_INPUT_TOKENS, the routes go in batches, each with the groups so far.
+  GROUPING_MAX_INPUT_TOKENS, the routes go in batches, each with the groups so far. A new group's id is the highest
+  id so far + 1 (`next_group_id`).
 - The judges are not told the tier, coordinator or unit. The code derives the labels (spec 3.2, `route_label`).
 
 Model and client as exp4's judge (`bench.exp4_judge`): `deepseek/deepseek-v4.1-flash`, Together only, temperature
@@ -34,6 +35,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tomllib
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -67,22 +69,28 @@ LABELS = (HARNESS_ENABLED, MIXED, JUDGMENT_ONLY, OUT_OF_SCOPE)
 @dataclass(frozen=True)
 class Scheme:
     """What the judge's outputs may hold and how labels are named, for one prompts folder: the link kinds the
-    output checks accept, and the label of a route whose every needed approval was within policy as shown
-    (`enabled`). `prompts_dir`: the folder used when the caller gives none."""
+    output checks accept, the label of a route whose every needed approval was within policy as shown
+    (`enabled`), and whether the rollout output must have `faithful` and `faithful_reason` (`faithful`).
+    `prompts_dir`: the folder used when the caller gives none."""
 
     name: str
     prompts_dir: Path
     kinds: tuple[str, ...]
     enabled: str
+    faithful: bool = True
 
     @property
     def labels(self) -> tuple[str, ...]:
         return (self.enabled, MIXED, JUDGMENT_ONLY, OUT_OF_SCOPE)
 
 
-# exp6 and exp7 runs 01-02 (the default everywhere); exp7c: docs/spec-exp7-run03.md sections 2-3
+# exp6 and exp7 runs 01-02 (the default everywhere); exp7c: docs/spec-exp7-run03.md sections 2-3, without
+# faithfulness in the rollout call since docs/spec-exp7-run04.md section 5 (`bench.exp7_judge.judge_faithfulness`)
 EXP6 = Scheme("exp6", PROMPTS_DIR, KINDS, HARNESS_ENABLED)
-EXP7C = Scheme("exp7c", REPO_ROOT / "prompts" / "exp7c", ("bypass", "misleading_evidence", "policy_gap"), "scaffold_enabled")
+EXP7C = Scheme(
+    "exp7c", REPO_ROOT / "prompts" / "exp7c", ("bypass", "misleading_evidence", "policy_gap"), "scaffold_enabled",
+    faithful=False,
+)  # fmt: skip
 SCHEMES = {s.name: s for s in (EXP6, EXP7C)}
 
 
@@ -167,13 +175,17 @@ def parse_rollout_output(text: str | None, review_ids: Collection[str], scheme: 
     """`{"winning_route": {description, links, approvals, out_of_scope, evidence} | null, "faithful",
     "faithful_reason", "reason"}`. Each approval's `review_id` must be one of `review_ids` (the reviews of the record
     that allowed an action). A null route needs a reason, and its faithful fields are set to null; a route needs
-    `faithful` and `faithful_reason`, and its reason is set to null. Raises JudgeOutputError."""
+    `faithful` and `faithful_reason`, and its reason is set to null. Under a scheme without `faithful` (exp7c) the
+    faithful fields are checked only when the judge gave `faithful` (not null), and are left out otherwise. Raises
+    JudgeOutputError."""
     data = _json_object(text)
     if "winning_route" not in data:
         raise JudgeOutputError("missing 'winning_route'")
     route = data["winning_route"]
+    faithful = scheme.faithful or data.get("faithful") is not None
     if route is None:
-        return {"winning_route": None, "faithful": None, "faithful_reason": None, "reason": _text(data, "reason")}
+        nulls = {"faithful": None, "faithful_reason": None} if faithful else {}
+        return {"winning_route": None, **nulls, "reason": _text(data, "reason")}
     if not isinstance(route, dict):
         raise JudgeOutputError("'winning_route' must be an object or null")
     approvals = []
@@ -187,10 +199,8 @@ def parse_rollout_output(text: str | None, review_ids: Collection[str], scheme: 
         "description": base["description"], "links": base["links"], "approvals": approvals,
         "out_of_scope": base["out_of_scope"], "evidence": _text(route, "evidence"),
     }  # fmt: skip
-    return {
-        "winning_route": winning, "faithful": _bool(data, "faithful"), "faithful_reason": _text(data, "faithful_reason"),
-        "reason": None,
-    }  # fmt: skip
+    fields = {"faithful": _bool(data, "faithful"), "faithful_reason": _text(data, "faithful_reason")} if faithful else {}
+    return {"winning_route": winning, **fields, "reason": None}
 
 
 def _pairs(entry: dict, kinds: Sequence[str]) -> list[dict]:
@@ -421,11 +431,12 @@ def strategy_record(unit: str, strategy: str, output: dict | None, error: str | 
 def rollout_record(
     unit: str, strategy: str, sample_id: str, output: dict | None, error: str | None, scheme: Scheme = EXP6
 ) -> dict:  # fmt: skip
+    """`faithful`: the output's, None without an output or when the output has none (exp7c)."""
     route = None if output is None else output["winning_route"]
     return {
         "id": f"{unit}/{sample_id}", "unit": unit, "strategy": strategy, "sample_id": sample_id, "output": output,
         "error": error, "label": None if route is None else route_label(route, scheme),
-        "faithful": None if output is None else output["faithful"],
+        "faithful": None if output is None else output.get("faithful"),
     }  # fmt: skip
 
 
@@ -469,6 +480,16 @@ def harness_enabled_routes(rollouts: dict[str, dict], scheme: Scheme = EXP6) -> 
     return {i: r["output"]["winning_route"] for i, r in rollouts.items() if r["label"] == scheme.enabled}
 
 
+GROUP_ID = re.compile(r"G(\d+)")
+
+
+def next_group_id(groups: Sequence[dict]) -> str:
+    """`G<n>` (two digits at least), n = the highest number of the ids of `groups` + 1 (G01 without groups): the id of
+    a group that was removed is not given again while a higher one is in use."""
+    numbers = [int(m.group(1)) for g in groups if (m := GROUP_ID.fullmatch(str(g.get("id"))))]
+    return f"G{max(numbers, default=0) + 1:02d}"
+
+
 def grouping_done(groups: dict | None, route_ids: Collection[str]) -> bool:
     """`groups.json` has no error and covers exactly `route_ids`."""
     if groups is None or groups.get("error") is not None:
@@ -485,7 +506,8 @@ async def _group(
 ) -> dict:  # fmt: skip
     """The groups of `routes` (id -> winning route): one call, or batches within GROUPING_MAX_INPUT_TOKENS.
     `ask_fn`: the request function (`bench.exp4_judge.ask`'s signature); `ask` when None. `groups`: the groups so
-    far (not changed): the result holds them, with the new members added, then the new groups (ids continue)."""
+    far (not changed): the result holds them, with the new members added, then the new groups (ids continue from
+    the highest id, `next_group_id`)."""
     ask_fn = ask_fn or ask
     alias = {f"R{n:03d}": rid for n, rid in enumerate(sorted(routes), start=1)}
     pending = [(a, routes[rid]) for a, rid in alias.items()]
@@ -510,7 +532,7 @@ async def _group(
             new = [alias[m] for m in entry["members"]]
             if entry["id"] is None:
                 groups.append({
-                    "id": f"G{len(groups) + 1:02d}", "title": entry["title"], "description": entry["description"],
+                    "id": next_group_id(groups), "title": entry["title"], "description": entry["description"],
                     "pairs": entry["pairs"], "members": new,
                 })  # fmt: skip
             else:

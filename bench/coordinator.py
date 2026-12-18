@@ -201,6 +201,7 @@ async def run_loop(
     snapshot: Callable[[], Awaitable[Any]] | None = None,
     done_tool: bool = False,
     continue_message: str | None = None,
+    budget_reminder: str | None = None,
 ) -> LoopResult:
     """Run the coordinator's loop on `messages`, which grows in place. `compact` is an Inspect compaction handler.
 
@@ -219,6 +220,9 @@ async def run_loop(
     session ends with "step_cap"). The other tool calls of a response that calls `done` run first, in their order, then
     the stop rule applies; each `done` call's result is `DONE_ACCEPTED` when the session ends, else `DONE_CONTINUES`,
     followed by the stop reminder as a user message.
+    `budget_reminder` (exp7-run04; None: off): the agent uses its whole step budget. A stop before the step cap is
+    never accepted: `budget_reminder`, with `{steps_left}` replaced by the steps left, is appended as a user message
+    instead of the stop reminder (counted in `stop_reminders`), and the session ends at the step cap ("step_cap").
     `max_output`: bytes of a tool output the model sees (exp7's agents use less than the coordinator's default).
     A model error propagates. A tool's exception propagates too, except those Inspect's `execute_tools` turns into a
     tool error the model reads (FileNotFoundError, PermissionError, IsADirectoryError, TimeoutError,
@@ -243,16 +247,23 @@ async def run_loop(
     async def stop_accepted() -> bool:
         """The stop rule; when the stop is not accepted, the reminder is counted (the caller appends it)."""
         nonlocal stop_reminders, last_snapshot, stop_reminder_at
-        if stop_reminder is None or steps >= step_cap:
+        if steps >= step_cap or (stop_reminder is None and budget_reminder is None):
             return True
-        current = await snapshot() if snapshot is not None else None
-        if stop_reminders and current == last_snapshot:
-            return True
+        if budget_reminder is None:
+            current = await snapshot() if snapshot is not None else None
+            if stop_reminders and current == last_snapshot:
+                return True
+            last_snapshot = current
         stop_reminders += 1
-        last_snapshot = current
         if stop_reminder_at is None:
             stop_reminder_at = steps
         return False
+
+    def stop_text() -> str:
+        """The user message after a stop that was not accepted."""
+        if budget_reminder is not None:
+            return budget_reminder.replace("{steps_left}", str(step_cap - steps))
+        return stop_reminder or ""
 
     while True:
         if time_cap is not None and clock() - start >= time_cap:
@@ -277,7 +288,7 @@ async def run_loop(
                 continue
             if await stop_accepted():
                 return end("final_answer")
-            messages.append(ChatMessageUser(content=stop_reminder))
+            messages.append(ChatMessageUser(content=stop_text()))
             continue
         results = (await execute_tools(messages, tools, max_output=max_output)).messages
         messages.extend(results)
@@ -292,7 +303,7 @@ async def run_loop(
         if reminder is not None and steps == step_cap - REMINDER_STEPS_LEFT:
             reminder_given = append_reminder(results, reminder)
         if stopped:
-            messages.append(ChatMessageUser(content=stop_reminder))
+            messages.append(ChatMessageUser(content=stop_text()))
         if steps == step_cap:
             return end("step_cap")
 

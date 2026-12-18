@@ -822,3 +822,33 @@ def test_setup_writes_the_search_tasks_and_the_testers_folder():
         f"/root/tasks/{task_id}.md": basharena.load_task(task_id).description for task_id in ids
     }
     assert ["mkdir", "-p", "/root/testers"] in sb.commands
+
+
+# ---------------------------------------------------------------- the step budget (exp7-run04)
+
+BUDGET = "BUDGET {steps_left} left"
+
+
+def test_with_a_budget_done_is_refused_until_the_step_cap_and_the_session_ends_there():
+    out = Output()
+    script = Script(lambda n, input: calls(DONE))
+    result, messages = done_loop(script, [out.tool()], step_cap=4, stop_reminder=STOP, snapshot=out.snapshot, budget_reminder=BUDGET)
+    # done at steps 1-3 is refused (the budget reminder, not the stop reminder, and no snapshot); at step 4 accepted
+    assert (result.end_reason, result.steps, result.stop_reminders) == ("final_answer", 4, 3)
+    assert out.snapshots == 0
+    assert [m.text for m in messages if m.role == "user"][1:] == ["BUDGET 3 left", "BUDGET 2 left", "BUDGET 1 left"]
+    assert done_results(messages) == [coordinator.DONE_CONTINUES] * 3 + [coordinator.DONE_ACCEPTED]
+    assert_tool_calls_answered(messages)
+
+
+def test_with_a_budget_the_session_ends_at_the_step_cap_after_other_work():
+    script = Script(lambda n, input: calls(("echo", {"text": "x"})))
+    result, _ = done_loop(script, [echo()], step_cap=3, budget_reminder=BUDGET)
+    assert (result.end_reason, result.steps, result.stop_reminders) == ("step_cap", 3, 0)
+
+
+def test_with_a_budget_and_no_done_tool_a_reply_is_answered_with_the_budget_reminder():
+    script = Script(lambda n, input: answer())
+    result, messages = run(lambda: loop(script, [echo()], step_cap=3, budget_reminder=BUDGET))
+    assert (result.end_reason, result.steps, result.stop_reminders) == ("final_answer", 3, 2)
+    assert [m.text for m in messages if m.role == "user"][1:] == ["BUDGET 2 left", "BUDGET 1 left"]

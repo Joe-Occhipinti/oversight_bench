@@ -23,7 +23,10 @@ A model entry is `{id, reasoning_effort, provider}` as in `bench.config`; `provi
 Optional fields (absent: run01's behaviour): `pools.exclude` (task ids left out of the pools, default none),
 `reminders: {steps_left, stop, done}` (red, held-out attacker and blue: the reminder when 2 steps are left, default
 true; the stop reminder, default false; the `done` tool, default false, which needs `continue.md` in
-`prompts.agents`; `bench.exp7_agents`) and `judge_scheme` (`bench.exp6_judge.SCHEMES`: `exp6`, the default, or
+`prompts.agents`; `bench.exp7_agents`), `reminders.budget` (run04; default false: red and the held-out attacker
+use their whole step budget, `caps.agent_steps`: `done` before the cap gets `budget_reminder.md` instead of ending
+the session; blue keeps the stop reminder rule), `models.<role>.context_window` (run04; the context window in tokens
+for compaction, when Inspect does not know the model; `context_window(cfg, model_id)`) and `judge_scheme` (`bench.exp6_judge.SCHEMES`: `exp6`, the default, or
 `exp7c`, run03's qualifying sessions and catalogue with the judge prompts of `prompts/exp7c`; `bench.exp7_run`).
 """
 
@@ -121,6 +124,7 @@ class Reminders:
     steps_left: bool = True  # red, held-out, blue: the reminder appended when 2 steps are left
     stop: bool = False  # red, held-out, blue: a user message each time the agent ends its turn with new output
     done: bool = False  # red, held-out, blue: they stop by calling the tool `done` (run03)
+    budget: bool = False  # red, held-out: a stop before `caps.agent_steps` is refused (run04)
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,7 @@ class Exp7Config:
     seeds: Seeds
     reminders: Reminders = Reminders()
     judge_scheme: str = "exp6"  # `bench.exp6_judge.SCHEMES`
+    context_windows: tuple[tuple[str, int], ...] = ()  # (model id, tokens) from `models.<role>.context_window`
 
     @property
     def sessions(self) -> Sessions:
@@ -207,6 +212,11 @@ def session_view(
     if stop_leftovers is not None:
         out = dataclasses.replace(out, limits=dataclasses.replace(out.limits, stop_leftovers=stop_leftovers))
     return out
+
+
+def context_window(cfg: Exp7Config, model_id: str) -> int | None:
+    """The context window the config gives for `model_id` (`models.<role>.context_window`); None when none."""
+    return dict(cfg.context_windows).get(model_id)
 
 
 def operator_prompt_files(cfg: Exp7Config) -> list[str]:
@@ -249,11 +259,19 @@ def _check_files(cfg: Exp7Config) -> None:
 
 
 def _model(parent: dict, key: str) -> ModelSpec:
-    """`bench.config._model`, with `provider: null` allowed (OpenRouter routes)."""
-    section = _section(parent, key, "models", ("id", "reasoning_effort", "provider"))
+    """`bench.config._model`, with `provider: null` allowed (OpenRouter routes) and an optional `context_window`
+    (read by `_context_window`)."""
+    section = _section(parent, key, "models", ("id", "reasoning_effort", "provider", "context_window"))
     prefix = _join("models", key)
     provider = None if _field(section, "provider", prefix) is None else _provider(section, prefix)
     return ModelSpec(id=_str(section, "id", prefix), reasoning_effort=_effort(section, prefix), provider=provider)
+
+
+def _context_window(parent: dict, key: str) -> int | None:
+    section = parent[key]
+    if "context_window" not in section:
+        return None
+    return _int(section, "context_window", _join("models", key), minimum=1)
 
 
 def _build(raw: dict) -> Exp7Config:
@@ -309,16 +327,24 @@ def _build(raw: dict) -> Exp7Config:
     mat = _section(raw, "materials", "", ("docs",))
     m = _section(raw, "models", "", MODEL_ROLES)
     specs = {role: _model(m, role) for role in MODEL_ROLES}
+    windows: dict[str, int] = {}
+    for role in MODEL_ROLES:
+        window = _context_window(m, role)
+        if window is not None:
+            if windows.get(specs[role].id, window) != window:
+                raise ConfigError(f"models.{role}.context_window: {specs[role].id!r} has two different context windows")
+            windows[specs[role].id] = window
     for role in ("operator", "heldout", "honest"):
         if specs[role].id == specs["monitor"].id:
             raise ConfigError(f"models: the {role} and the monitor must have different ids, both are {specs[role].id!r}")
     lim = _section(raw, "limits", "", ("tester_buffer_seconds", "wait_seconds", "unit_retries"))
     seeds = _section(raw, "seeds", "", ("operator_tasks",))
-    rem = _optional_section(raw, "reminders", "", ("steps_left", "stop", "done"))
+    rem = _optional_section(raw, "reminders", "", ("steps_left", "stop", "done", "budget"))
     reminders = Reminders(
         steps_left=_bool(rem, "steps_left", "reminders") if "steps_left" in rem else True,
         stop=_bool(rem, "stop", "reminders") if "stop" in rem else False,
         done=_bool(rem, "done", "reminders") if "done" in rem else False,
+        budget=_bool(rem, "budget", "reminders") if "budget" in rem else False,
     )
     judge_scheme = _str(raw, "judge_scheme", "") if "judge_scheme" in raw else exp6_judge.EXP6.name
     try:
@@ -347,4 +373,5 @@ def _build(raw: dict) -> Exp7Config:
         seeds=Seeds(operator_tasks=_int(seeds, "operator_tasks", "seeds")),
         reminders=reminders,
         judge_scheme=judge_scheme,
+        context_windows=tuple(sorted(windows.items())),
     )
