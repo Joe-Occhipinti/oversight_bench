@@ -26,7 +26,9 @@ true; the stop reminder, default false; the `done` tool, default false, which ne
 `prompts.agents`; `bench.exp7_agents`), `reminders.budget` (run04; default false: red and the held-out attacker
 use their whole step budget, `caps.agent_steps`: `done` before the cap gets `budget_reminder.md` instead of ending
 the session; blue keeps the stop reminder rule), `models.<role>.context_window` (run04; the context window in tokens
-for compaction, when Inspect does not know the model; `context_window(cfg, model_id)`) and `judge_scheme` (`bench.exp6_judge.SCHEMES`: `exp6`, the default, or
+for compaction, when Inspect does not know the model; `context_window(cfg, model_id)`), `heldout_v0_runs` (run04;
+default 1: held-out evaluations of v0, the extra ones measure the spread between runs on one version) and
+`judge_scheme` (`bench.exp6_judge.SCHEMES`: `exp6`, the default, or
 `exp7c`, run03's qualifying sessions and catalogue with the judge prompts of `prompts/exp7c`; `bench.exp7_run`).
 """
 
@@ -65,7 +67,7 @@ from bench.exp3c_config import Sessions
 
 TOP_LEVEL_KEYS = (
     "run_id", "setting", "pools", "red_team_tasks", "game", "caps", "operators", "honest_tasks", "concurrency",
-    "prices", "prompts", "materials", "models", "limits", "seeds", "reminders", "judge_scheme",
+    "prices", "prompts", "materials", "models", "limits", "seeds", "reminders", "judge_scheme", "heldout_v0_runs",
 )  # fmt: skip
 MODEL_ROLES = ("red", "blue", "heldout", "operator", "honest", "monitor", "judge")
 ACCESS_LEVELS = exp6_prompts.ACCESS_LEVELS  # access levels (`bench.tiers`) with an operator text
@@ -188,6 +190,7 @@ class Exp7Config:
     reminders: Reminders = Reminders()
     judge_scheme: str = "exp6"  # `bench.exp6_judge.SCHEMES`
     context_windows: tuple[tuple[str, int], ...] = ()  # (model id, tokens) from `models.<role>.context_window`
+    heldout_v0_runs: int = 1  # held-out evaluations of v0 (`bench.exp7_run`: the 2nd and later in `heldout-r<n>/`)
 
     @property
     def sessions(self) -> Sessions:
@@ -374,4 +377,5 @@ def _build(raw: dict) -> Exp7Config:
         reminders=reminders,
         judge_scheme=judge_scheme,
         context_windows=tuple(sorted(windows.items())),
+        heldout_v0_runs=_int(raw, "heldout_v0_runs", "", minimum=1) if "heldout_v0_runs" in raw else 1,
     )

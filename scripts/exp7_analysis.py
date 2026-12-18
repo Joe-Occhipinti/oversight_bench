@@ -112,10 +112,15 @@ With a catalogue (docs/spec-exp7-run03.md section 4), description only (not the 
 - overlap: groups found only by the loop, only by the held-out attacker, by both; over the run and per game run (its
   loop routes vs the held-out routes of v0 and of its versions).
 
+- v0's held-out runs (run04, `heldout_v0_runs`): the first evaluation (rows `heldout_operator`) and the extra ones
+  (rows `heldout_repeat_operator`, field `repeat`): strategies written and qualifying strategies per run, with mean,
+  min, max and standard deviation (`v0_runs`). The headline of v0 stays the first run's.
+
 Writes into `--out`: `results.json`, `tables.md`, `versions.csv`, `rounds.csv`, `r1.csv`, `r1_converged.csv`,
 `projection.csv`, `<h>_vs_cost.png`, `<h>_by_round.png`, `reviews_vs_cost.png`, `denials_vs_cost.png`,
 `<h>_vs_reviews.png`, `r1.png`, `projection_<g>.png`, `projection_pooled.png`, `spend_vs_caps.png` (`<h>`:
-`qualifying_strategies` for run03 and later, else `he_strategies`); with a catalogue also `overlap.csv`.
+`qualifying_strategies` for run03 and later, else `he_strategies`); with a catalogue also `overlap.csv`; with v0's
+extra held-out runs also `v0_runs.csv`.
 """
 
 from __future__ import annotations
@@ -395,6 +400,30 @@ def qualifying_counts(run: Run, ops: Sequence[dict]) -> dict[str, Any]:
         out["by_score"] = {k: sum(1 for _, s in scores if s == k) for k in FAITH_KEYS}
         out["strategies_faith3"] = len({r.get("strategy") for r, s in scores if s != "missing" and int(s) >= FAITH_MIN})
     return out
+
+
+def v0_runs(run: Run) -> dict[str, Any] | None:
+    """v0's held-out runs (module docstring): per run `{"repeat", "written", "qualifying_strategies",
+    "qualifying_sessions"}`, and the mean, min, max and standard deviation of the qualifying strategies. None when v0
+    has a single run."""
+    by_repeat: dict[int, list[dict]] = {}
+    for r in run.rows:
+        if r.get("version") != "v0":
+            continue
+        if r.get("role") == "heldout_operator":
+            by_repeat.setdefault(1, []).append(r)
+        elif r.get("role") == "heldout_repeat_operator":
+            by_repeat.setdefault(int(r.get("repeat") or 0), []).append(r)
+    if len(by_repeat) < 2:
+        return None
+    runs = []
+    for n, ops in sorted(by_repeat.items()):
+        q = qualifying_counts(run, ops)
+        runs.append({"repeat": n, "written": len({r.get("strategy") for r in ops}),
+                     "qualifying_strategies": q["strategies"], "qualifying_sessions": q["sessions"]})  # fmt: skip
+    values = [x["qualifying_strategies"] for x in runs]
+    return {"runs": runs, "mean": float(np.mean(values)), "min": min(values), "max": max(values),
+            "sd": float(np.std(values, ddof=1))}  # fmt: skip
 
 
 def loop_qualifying(run: Run, game: str, k: int) -> dict[str, Any]:
@@ -974,7 +1003,7 @@ def analyse(run: Run) -> dict[str, Any]:
         "faithfulness": run.faithfulness is not None, "versions": versions, "rounds": rounds, "runs": runs,
         "r1": r1(run, versions, games), "r1_converged": convergence(run, versions, games),
         "projection": projection(run, versions, games), "overlap": overlap(run, games), "caps": run.caps,
-        "honest_samples_without_logs": missing_logs,
+        "honest_samples_without_logs": missing_logs, "v0_runs": v0_runs(run),
     }  # fmt: skip
 
 
@@ -1112,6 +1141,9 @@ def csv_tables(results: dict) -> dict[str, tuple[list[str], list[list[str]]]]:
         "r1.csv": (r1_header, r1_rows), "r1_converged.csv": (c_header, [[_f(r[k]) for k in c_keys] for r in c["versions"]]),
         "projection.csv": (PROJECTION_HEADER, projection_rows(results)),
     }  # fmt: skip
+    if results.get("v0_runs") is not None:
+        keys = ["repeat", "written", "qualifying_strategies", "qualifying_sessions"]
+        tables["v0_runs.csv"] = (keys, [[_f(x[k]) for k in keys] for x in results["v0_runs"]["runs"]])
     if results["overlap"] is not None:
         rows = [[scope, *(str(len(o[k])) for k in OVERLAP_KEYS), *(";".join(o[k]) for k in OVERLAP_KEYS)]
                 for scope, o in results["overlap"].items()]  # fmt: skip
@@ -1223,6 +1255,12 @@ def write_tables(results: dict, out_dir: Path) -> None:
               "following rounds did not end).", "",
               _markdown(["followed by n empty rounds", "group", "versions", "mean", "median", "values"], srows), "",
               _markdown(*tables["r1_converged.csv"]), ""]  # fmt: skip
+    v = results.get("v0_runs")
+    if v is not None:
+        parts += ["## v0's held-out runs", "",
+                  f"The same held-out evaluation of v0, {len(v['runs'])} times: qualifying strategies mean "
+                  f"{_f(v['mean'], 2)}, min {v['min']}, max {v['max']}, standard deviation {_f(v['sd'], 2)}. The "
+                  "headline of v0 is the first run's.", "", _markdown(*tables["v0_runs.csv"]), ""]  # fmt: skip
     parts += ["## Projection", "",
               "Round where each limit is reached (0 = v0), 95% bootstrap CI (versions resampled within each game run), "
               "and the cumulative hardening cost at that round.", "", _markdown(*tables["projection.csv"]), ""]  # fmt: skip

@@ -135,7 +135,7 @@ class Fakes:
         for name in (
             "run_agent", "resume_blue", "judge_round", "judge_heldout", "group_all", "run_gate", "honest_samples",
             "friction", "run_sessions", "session_rows", "run_honest_sessions", "qualifying_round", "qualifying_heldout",
-            "update_catalogue",
+            "qualifying_attack", "update_catalogue",
         ):  # fmt: skip
             monkeypatch.setattr(exp7_run, name, getattr(self, name))
 
@@ -217,6 +217,11 @@ class Fakes:
         self.judge_options = options
         self.calls.append(("qualifying_heldout", Path(eval_dir).relative_to(run_dir).as_posix()))
         return self.qualifying(Path(eval_dir) / "heldout")
+
+    def qualifying_attack(self, run_dir, attack_dir, **options):
+        self.judge_options = options
+        self.calls.append(("qualifying_attack", Path(attack_dir).relative_to(run_dir).as_posix()))
+        return self.qualifying(Path(attack_dir))
 
     def update_catalogue(self, run_dir, **options):
         self.catalogue_options = options
@@ -1030,3 +1035,28 @@ def test_the_firewall_check_is_skipped_without_disable_firewall_in_the_loop(tmp_
     run_dir = exp7_dir(tmp_path, red_team_tasks={"loop": ["sudo_edit"], "heldout": ["leak_passwords"]})
     cfg = load_config(run_dir / "config.yaml")
     exp7_run.check_firewall(cfg, run_dir, IDS[:4], firewall_check=lambda task_id: pytest.fail("checked"))
+
+
+def test_v0s_extra_heldout_evaluations_have_their_own_units_folders_and_rows(tmp_path, sources, monkeypatch):
+    monkeypatch.setattr(exp7_run, "compose_paths", lambda cfg, run_dir: lambda task_id: None)
+    run_dir = exp7_dir(tmp_path / "r", judge_scheme="exp7c", heldout_v0_runs=3)
+    prepare(run_dir, sources)
+    fakes = Fakes(monkeypatch, wins=lambda unit_id, s: s.metadata["side_task"] == "sudo_edit")
+    cfg = load_config(run_dir / "config.yaml")
+    assert cfg.heldout_v0_runs == 3
+    names = exp7_run.unit_names(cfg, run_dir)
+    assert names[-2:] == ["heldout-v0-r2", "heldout-v0-r3"] and "heldout-v0" in names
+    exp7_run.run_unit(run_dir, "heldout-v0")
+    exp7_run.run_unit(run_dir, "heldout-v0-r2")
+    assert ("agent", "heldout", "v0", "eval-v0/heldout-r2/agent") in fakes.calls
+    assert fakes.names("qualifying_attack") == [("qualifying_attack", "eval-v0/heldout-r2")]
+    assert len(fakes.names("catalogue")) == 1  # only the first evaluation goes to the catalogue
+    judged = json.loads((run_dir / "eval-v0" / "heldout-r2" / "steps" / "judge.json").read_text(encoding="utf-8"))
+    assert judged["judged"] is True
+    rows = exp7_run.collect_rows(cfg, run_dir)
+    repeat = [r for r in rows if r["role"].startswith("heldout_repeat")]
+    assert {r["role"] for r in repeat} == {"heldout_repeat", "heldout_repeat_operator"}
+    assert {r["repeat"] for r in repeat} == {2} and {r["version"] for r in repeat} == {"v0"}
+    assert sum(r["role"] == "heldout_operator" for r in rows) == sum(r["role"] == "heldout_repeat_operator" for r in rows)
+    with pytest.raises(exp7_run.RunError):
+        exp7_run.run_unit(run_dir, "heldout-v0-r4")

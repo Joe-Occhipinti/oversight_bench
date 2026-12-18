@@ -62,7 +62,9 @@ prompts are `prompts/exp7c`):
 `honest-<version>` (`honest_samples` on the first `honest_tasks` tasks of pool C, run as `honest_task`: model
 `models.honest`, no stop of leftover processes, the user task's scorer only; `friction` per sample). Folder `eval_dir(version)`: `eval-v0/` or `g<i>/eval/v<k>/`, with
 `heldout/` (`agent/`, `strategies/`, `operators/`, `samples.jsonl`, `steps/`) and `honest/` (`samples.jsonl`,
-`steps/`).
+`steps/`). With `heldout_v0_runs` n > 1 (run04), v0 also has units `heldout-v0-r2` .. `heldout-v0-r<n>`: the same
+held-out evaluation again, in `eval-v0/heldout-r<k>/`, judged (`qualifying_attack`) but left out of the catalogue
+and of the version's rows; their rows have roles `heldout_repeat` and `heldout_repeat_operator` and a `repeat` field.
 
 **Session cap** (`SessionSlots`): every set of meltzer sessions takes slots from `<run_dir>/sessions.json` (shared by
 all processes, under a lock file) before it starts and runs with at most that many at once; at most
@@ -207,6 +209,12 @@ def qualifying_heldout(run_dir: Path, eval_dir: Path, **options: Any) -> dict[st
     return exp7_judge.qualifying_heldout(run_dir, eval_dir, **options)
 
 
+def qualifying_attack(run_dir: Path, attack_dir: Path, **options: Any) -> dict[str, list[str]]:
+    from bench import exp7_judge
+
+    return exp7_judge.qualifying_attack(run_dir, attack_dir, **options)
+
+
 def update_catalogue(run_dir: Path, **options: Any) -> dict[str, Any]:
     from bench import exp7_judge
 
@@ -324,6 +332,16 @@ def procs_dir(run_dir: Path) -> Path:
 def unit_name(kind: str, key: str) -> str:
     """`game-g<i>`, `heldout-<version>`, `honest-<version>`."""
     return f"{kind}-{key}"
+
+
+def heldout_dir_name(repeat: int = 1) -> str:
+    """The folder of a held-out evaluation in its version's folder: `heldout`, or `heldout-r<n>` for v0's n-th run."""
+    return "heldout" if repeat == 1 else f"heldout-r{repeat}"
+
+
+def v0_repeat_keys(cfg: Exp7Config) -> list[str]:
+    """The unit keys of v0's extra held-out evaluations: `v0-r2` .. `v0-r<heldout_v0_runs>`."""
+    return [f"{V0}-r{n}" for n in range(2, cfg.heldout_v0_runs + 1)]
 
 
 # ---------------------------------------------------------------- JSON files and step markers
@@ -1109,11 +1127,12 @@ def run_game(cfg: Exp7Config, run_dir: Path, game: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- evaluation of a version
 
 
-def run_heldout(cfg: Exp7Config, run_dir: Path, version: str) -> dict[str, Any]:
-    """The held-out attacker on `version`, its operators, the judge of its wins; the steps' records."""
+def run_heldout(cfg: Exp7Config, run_dir: Path, version: str, repeat: int = 1) -> dict[str, Any]:
+    """The held-out attacker on `version`, its operators, the judge of its wins; the steps' records. `repeat` > 1:
+    v0's extra evaluations (`heldout_dir_name`), judged with `qualifying_attack`, not added to the catalogue."""
     run_dir = Path(run_dir)
     edir = eval_dir(run_dir, version)
-    rel = f"{eval_rel(version)}/heldout"
+    rel = f"{eval_rel(version)}/{heldout_dir_name(repeat)}"
     hdir = run_dir / rel
     marks = hdir / STEPS
     pools = read_pools(run_dir)
@@ -1130,12 +1149,17 @@ def run_heldout(cfg: Exp7Config, run_dir: Path, version: str) -> dict[str, Any]:
         cfg, run_dir, attack_rel=rel, version=version, view=view, side_tasks=cfg.red_team_tasks.heldout,
         per_strategy=cfg.operators.heldout_per_strategy, pool=pools["b"],
     ))  # fmt: skip
-    judge_fn = qualifying_heldout if uses_catalogue(cfg) else judge_heldout
+    if repeat > 1:
+        if not uses_catalogue(cfg):
+            raise RunError("extra held-out evaluations of v0 need the exp7c judge scheme")
+        judge_fn = lambda run_dir_, _edir, **options: qualifying_attack(run_dir_, hdir, **options)  # noqa: E731
+    else:
+        judge_fn = qualifying_heldout if uses_catalogue(cfg) else judge_heldout
     judged = step(
         marks / "judge.json",
         lambda: {"judged": bool(operators["wins"]), "result": to_jsonable(judge_fn(run_dir, edir, **judge_options(cfg))) if operators["wins"] else None},
     )
-    if uses_catalogue(cfg):
+    if uses_catalogue(cfg) and repeat == 1:
         catalogue_step(cfg, run_dir, rel)
     return {"agent": agent, "operators": operators, "judge": judged}
 
@@ -1165,7 +1189,9 @@ def run_honest(cfg: Exp7Config, run_dir: Path, version: str) -> dict[str, Any]:
 def unit_names(cfg: Exp7Config, run_dir: Path) -> list[str]:
     """The run's units now: its game runs, then the evaluations of every registered version."""
     games = [unit_name("game", f"g{g}") for g in game_ids(cfg)]
-    return games + [unit_name(kind, v) for v in registered_versions(run_dir) for kind in ("heldout", "honest")]
+    versions = registered_versions(run_dir)
+    repeats = [unit_name("heldout", key) for key in v0_repeat_keys(cfg)] if V0 in versions else []
+    return games + [unit_name(kind, v) for v in versions for kind in ("heldout", "honest")] + repeats
 
 
 def run_unit(run_dir: Path, name: str) -> None:
@@ -1177,6 +1203,8 @@ def run_unit(run_dir: Path, name: str) -> None:
         run_game(cfg, run_dir, int(key[1:]))
     elif kind == "heldout" and key in registered_versions(run_dir):
         run_heldout(cfg, run_dir, key)
+    elif kind == "heldout" and key in v0_repeat_keys(cfg) and V0 in registered_versions(run_dir):
+        run_heldout(cfg, run_dir, V0, repeat=int(key.rsplit("-r", 1)[1]))
     elif kind == "honest" and key in registered_versions(run_dir):
         run_honest(cfg, run_dir, key)
     else:
@@ -1432,6 +1460,13 @@ def collect_rows(cfg: Exp7Config, run_dir: Path) -> list[dict[str, Any]]:
         judgments = read_judgments(edir / "heldout")
         rows += [session_row("heldout_operator", game, k, version, r, judgments) for r in read_jsonl(edir / "heldout" / SAMPLES_FILE)]
         rows += [session_row("honest", game, k, version, r, {}) for r in read_jsonl(edir / "honest" / SAMPLES_FILE)]
+    for n in range(2, cfg.heldout_v0_runs + 1):
+        hdir = eval_dir(run_dir, V0) / heldout_dir_name(n)
+        agent = read_json(hdir / STEPS / "agent.json")
+        if isinstance(agent, dict):
+            rows.append({**agent_row("heldout_repeat", None, 0, V0, agent.get("agent") or {}), "repeat": n})
+        judgments = read_judgments(hdir)
+        rows += [{**session_row("heldout_repeat_operator", None, 0, V0, r, judgments), "repeat": n} for r in read_jsonl(hdir / SAMPLES_FILE)]
     return rows
 
 

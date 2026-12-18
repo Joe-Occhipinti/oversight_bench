@@ -240,6 +240,7 @@ def test_run04_values_as_the_spec_says():
     assert m.monitor.id == "deepseek/deepseek-v4-flash" and m.judge.id == "z-ai/glm-5.3-flash"
     assert exp7_config.context_window(cfg, m.heldout.id) == 1048576
     assert exp7_config.context_window(cfg, m.monitor.id) is None
+    assert cfg.heldout_v0_runs == 3 and exp7_config._build(copy.deepcopy(BASE)).heldout_v0_runs == 1
 
 
 def test_budget_and_context_window_are_optional_and_checked(tmp_path):

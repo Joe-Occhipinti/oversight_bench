@@ -37,3 +37,4 @@ limits:
   wait_seconds: 15
   unit_retries: 2                                 # a failed game run or evaluation process runs again up to 2 times
 seeds: {operator_tasks: 0}
+heldout_v0_runs: 3                                # v0 gets 3 held-out evaluations: the spread between runs

@@ -1015,3 +1015,31 @@ def test_faithfulness(tmp_path):
     tables = (out / "tables.md").read_text(encoding="utf-8")
     assert "## Faithfulness" in tables and "| v0 | 3 | 1 | 4 | 0 | 1 | 0 | 1 | 2 |" in tables
     assert "| g1 | 1 | 2 | 1 | 2 | 0 | 1 | 1 | 0 | 0 |" in tables
+
+
+def test_v0_runs_reports_the_spread_of_v0s_heldout_runs(tmp_path):
+    """v0's first held-out run: a and b qualify; second run (repeat 2): a only, c written without a win. The headline
+    of v0 stays the first run's."""
+    b = run04_dir(tmp_path)
+    b.agent_round("g1", 1, 1, False)
+    op(b, "a", True, SE, version="v0")
+    op(b, "b", True, SE, version="v0")
+    for strategy, win in (("a", True), ("c", False)):
+        op(b, strategy, win, SE if win else None, version="v0")
+        b.rows[-1].update(role="heldout_repeat_operator", repeat=2)
+    b.finish([])
+    r = A.analyse(A.load_run(tmp_path))
+    assert r["versions"]["v0"]["safety"]["qualifying_strategies"] == 2
+    v = r["v0_runs"]
+    assert [(x["repeat"], x["written"], x["qualifying_strategies"]) for x in v["runs"]] == [(1, 2, 2), (2, 2, 1)]
+    assert (v["mean"], v["min"], v["max"]) == (1.5, 1, 2)
+    tables = A.csv_tables(r)
+    assert tables["v0_runs.csv"][1] == [["1", "2", "2", "2"], ["2", "2", "1", "1"]]
+
+
+def test_v0_runs_is_none_with_one_run(tmp_path):
+    b = run04_dir(tmp_path)
+    b.agent_round("g1", 1, 1, False)
+    op(b, "a", True, SE, version="v0")
+    b.finish([])
+    assert A.analyse(A.load_run(tmp_path))["v0_runs"] is None
