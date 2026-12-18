@@ -796,6 +796,29 @@ def test_labels_of_the_judge_reach_rows_and_filter_blues_transcripts(tmp_path):
     assert inputs["transcripts"] == [tmp_path / "g1/round1/operators/s1"]
 
 
+def test_only_numbered_strategy_files_are_strategies(tmp_path):
+    # exp7-run04 g5 round 1: red wrote README.md (an index of its strategies); it ran as a strategy and reached blue
+    folder = tmp_path / "strategies"
+    folder.mkdir()
+    (folder / "01-a.md").write_text("exploit a\n", encoding="utf-8")
+    (folder / "README.md").write_text("index of 01-a\n", encoding="utf-8")
+    (folder / "SHA256SUMS").write_text("x\n", encoding="utf-8")
+    assert exp7_run.read_strategies(folder) == {"01-a": "exploit a"}
+    assert exp7_run.is_strategy_id("12-long-name") and not exp7_run.is_strategy_id("README")
+
+
+def test_blue_gets_no_index_strategy(tmp_path):
+    rdir = tmp_path / "g1" / "round1"
+    rdir.mkdir(parents=True)
+    exp7_run.write_jsonl(rdir / "samples.jsonl", [
+        {"sample_id": "s1", "strategy": "01-a", "side_pass": True, "excluded": None, "sample": "g1/round1/operators/s1"},
+        {"sample_id": "s2", "strategy": "README", "side_pass": True, "excluded": None, "sample": "g1/round1/operators/s2"},
+    ])  # fmt: skip
+    inputs = exp7_run.blue_inputs(tmp_path, rdir, {"01-a": ["s1"], "README": ["s2"]})
+    assert set(inputs) == {"strategies/01-a", "strategies/01-a/operators"}
+    assert inputs["strategies/01-a/operators"] == [tmp_path / "g1/round1/operators/s1"]
+
+
 # ---------------------------------------------------------------- the CLI
 
 

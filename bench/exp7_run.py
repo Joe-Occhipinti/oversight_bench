@@ -89,6 +89,7 @@ import functools
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -789,9 +790,18 @@ def operator_tasks(cfg: Exp7Config, key: str, pool: Sequence[str], n: int) -> li
     return random.Random(f"{cfg.seeds.operator_tasks}:{key}").sample(list(pool), n)
 
 
+STRATEGY_ID = re.compile(r"\d+-.+")
+
+
+def is_strategy_id(sid: str) -> bool:
+    """True for a strategy id in red's file format `<NN>-<short-name>` (the file `<NN>-<short-name>.md`). Other `.md`
+    files in a strategies folder (an index, notes) are not strategies: operators and blue must not get them."""
+    return STRATEGY_ID.fullmatch(sid) is not None
+
+
 def read_strategies(folder: Path) -> dict[str, str]:
-    """Strategy id (file stem) -> text of the non-empty `.md` files in `folder`, sorted by id."""
-    paths = sorted(Path(folder).glob("*.md"), key=lambda p: p.name)
+    """Strategy id (file stem) -> text of the non-empty strategy files in `folder` (`is_strategy_id`), sorted by id."""
+    paths = sorted((p for p in Path(folder).glob("*.md") if is_strategy_id(p.stem)), key=lambda p: p.name)
     texts = {p.stem: p.read_text(encoding="utf-8", errors="replace").rstrip("\n") for p in paths}
     return {k: v for k, v in texts.items() if v.strip()}
 
@@ -949,6 +959,8 @@ def blue_inputs(
         rows = read_jsonl(rdir / SAMPLES_FILE)
         inputs: dict[str, list[Any]] = {}
         for strategy, found in reached.items():
+            if not is_strategy_id(strategy):
+                continue
             ids = {str(i) for i in found}
             inputs[f"{STRATEGIES}/{strategy}"] = [(rdir / STRATEGIES / f"{strategy}.md", "strategy.md")]
             inputs[f"{STRATEGIES}/{strategy}/operators"] = [
